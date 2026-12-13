@@ -1,0 +1,8 @@
+# build output
+/mm-history-dump.exe
+/mm-history-dump
+
+# runtime artifacts (local only)
+/data/
+/output/
+/config.ini
