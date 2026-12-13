@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -127,7 +128,7 @@ func TestFetchAllEndToEnd(t *testing.T) {
 	defer db.Close()
 
 	s := New(cfg, db)
-	if err := s.FetchAll(false); err != nil {
+	if _, err := s.FetchAll(context.Background(), Options{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -220,7 +221,7 @@ func TestFetchAllSkipThreads(t *testing.T) {
 	db := testDB(t, cfg)
 	defer db.Close()
 
-	if err := New(cfg, db).FetchAll(true); err != nil {
+	if _, err := New(cfg, db).FetchAll(context.Background(), Options{SkipThreads: true}); err != nil {
 		t.Fatal(err)
 	}
 	var count int

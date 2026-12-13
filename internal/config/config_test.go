@@ -74,3 +74,29 @@ func TestKeysCaseInsensitive(t *testing.T) {
 		t.Errorf("got %q %q", cfg.APIURL, cfg.APIToken)
 	}
 }
+
+func TestPageGuards(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.ini")
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxPagesPerChannel != 200 || cfg.MaxPagesPerThread != 2000 {
+		t.Fatalf("default guards = %d/%d", cfg.MaxPagesPerChannel, cfg.MaxPagesPerThread)
+	}
+
+	content := "[DEFAULT]\nmax_pages_per_channel = 5\nmax_pages_per_thread = 'abc'\n"
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxPagesPerChannel != 5 {
+		t.Errorf("max_pages_per_channel = %d", cfg.MaxPagesPerChannel)
+	}
+	if cfg.MaxPagesPerThread != 2000 {
+		t.Errorf("malformed guard must fall back to default, got %d", cfg.MaxPagesPerThread)
+	}
+}

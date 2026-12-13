@@ -127,11 +127,12 @@ type Thread struct {
 	UnreadMentions int64
 }
 
-// ThreadRoot is one row of the MissingThreadRoots query.
+// ThreadRoot is one row of the thread backfill queries.
 type ThreadRoot struct {
 	RootID      string
 	ChannelID   string
 	ChannelName string
 	Expected    int64
 	Actual      int64
+	LastReplyAt int64
 }

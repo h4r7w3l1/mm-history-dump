@@ -4,51 +4,78 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"mm-history-dump-go/internal/config"
 	"mm-history-dump-go/internal/console"
+	"mm-history-dump-go/internal/job"
+	"mm-history-dump-go/internal/mm"
 	"mm-history-dump-go/internal/store"
 	"mm-history-dump-go/internal/sync"
 )
 
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "Ошибка:", err)
-		os.Exit(1)
-	}
+	os.Exit(run())
 }
 
-func run() error {
+func run() int {
 	console.Setup()
 	log.SetFlags(0)
 
 	fetchAll := flag.Bool("fetch-all", false, "Загрузить все данные через API")
 	skipThreads := flag.Bool("skip-threads", false, "Пропустить загрузку тредов")
+	full := flag.Bool("full", false, "Пересканировать каналы целиком, игнорируя контрольные точки")
 	flag.Parse()
 
 	if !*fetchAll {
 		flag.Usage()
-		return fmt.Errorf("укажите --fetch-all")
+		return 2
 	}
 
 	cfg, err := config.Load("config.ini")
 	if err != nil {
-		return err
+		fmt.Fprintln(os.Stderr, "Ошибка:", err)
+		return 2
 	}
 	if cfg.APIURL == "" || cfg.APIToken == "" {
-		return fmt.Errorf("api_url и api_token должны быть заданы в config.ini")
+		fmt.Fprintln(os.Stderr, "Ошибка: api_url и api_token должны быть заданы в config.ini")
+		return 2
 	}
 
 	db, err := store.Open(cfg.SQLitePath)
 	if err != nil {
-		return err
+		fmt.Fprintln(os.Stderr, "Ошибка:", err)
+		return 1
 	}
 	defer db.Close()
 
 	log.Printf("База данных: %s", cfg.SQLitePath)
-	return sync.New(cfg, db).FetchAll(*skipThreads)
+
+	tracker := job.NewTracker(cfg.ProgressDir, job.NewID())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	syncer := sync.New(cfg, db).WithTracker(tracker)
+	st, err := syncer.FetchAll(ctx, sync.Options{SkipThreads: *skipThreads, Full: *full})
+
+	if st != nil {
+		log.Printf("Статус задачи: %s (файл: %s)", st.State, tracker.Path())
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Ошибка:", mm.ErrorPrefix(err))
+		if st != nil && st.State == job.StateCancelled {
+			return 130
+		}
+		return 1
+	}
+	if st != nil && st.State == job.StatePartial {
+		log.Printf("Частичный успех: часть каналов или тредов загружена не полностью, см. coverage в %s", tracker.Path())
+	}
+	return 0
 }

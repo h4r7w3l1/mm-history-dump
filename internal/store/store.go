@@ -436,6 +436,60 @@ func (d *DB) MissingThreadRoots() ([]ThreadRoot, error) {
 	return out, rows.Err()
 }
 
+// ThreadRootsToSync lists roots whose thread needs (re)loading: the thread row
+// is missing, its reply_count/last_reply_at is behind the root post, or stored
+// non-deleted replies are fewer than reply_count (interrupted backfill).
+// It complements MissingThreadRoots with the incremental criteria.
+func (d *DB) ThreadRootsToSync() ([]ThreadRoot, error) {
+	rows, err := d.inner.Query(
+		`SELECT r.id, r.channel_id, COALESCE(r.channel_name, ''), r.reply_count,
+		        COALESCE(t.reply_count, 0), r.last_reply_at
+		   FROM messages r
+		   LEFT JOIN threads t ON t.post_id = r.id
+		  WHERE (r.root_id = '' OR r.root_id IS NULL)
+		    AND r.delete_at = 0
+		    AND r.reply_count > 0
+		    AND (
+		         t.id IS NULL
+		      OR COALESCE(t.reply_count, 0) <> r.reply_count
+		      OR COALESCE(t.last_reply_at, 0) < r.last_reply_at
+		      OR (SELECT COUNT(*) FROM messages m
+		           WHERE m.root_id = r.id AND m.delete_at = 0) < r.reply_count
+		    )
+		  ORDER BY r.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ThreadRoot
+	for rows.Next() {
+		var tr ThreadRoot
+		if err := rows.Scan(&tr.RootID, &tr.ChannelID, &tr.ChannelName,
+			&tr.Expected, &tr.Actual, &tr.LastReplyAt); err != nil {
+			return nil, err
+		}
+		out = append(out, tr)
+	}
+	return out, rows.Err()
+}
+
+// MarkThreadSynced stamps the thread row after a complete backfill so the next
+// run does not refetch it. Existing participants/unread columns are preserved.
+func (d *DB) MarkThreadSynced(rootID, channelID string, replyCount, lastReplyAt int64) error {
+	if rootID == "" {
+		return nil
+	}
+	_, err := d.inner.Exec(
+		`INSERT INTO threads(id, channel_id, post_id, reply_count, last_reply_at,
+			participants, unread_replies, unread_mentions)
+		 VALUES (?, ?, ?, ?, ?, '[]', 0, 0)
+		 ON CONFLICT(id) DO UPDATE SET
+			channel_id=excluded.channel_id, post_id=excluded.post_id,
+			reply_count=excluded.reply_count, last_reply_at=excluded.last_reply_at`,
+		rootID, channelID, rootID, replyCount, lastReplyAt)
+	return err
+}
+
 func boolToInt(b bool) int {
 	if b {
 		return 1

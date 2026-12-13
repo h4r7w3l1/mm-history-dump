@@ -1,13 +1,41 @@
 package mm
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// ClientOptions tunes the HTTP client. Zero values fall back to the defaults
+// used by the CLI (30s request timeout, 5 attempts, 500ms..15s backoff).
+type ClientOptions struct {
+	Timeout     time.Duration
+	MaxAttempts int
+	BaseDelay   time.Duration
+	MaxDelay    time.Duration
+}
+
+func (o ClientOptions) withDefaults() ClientOptions {
+	if o.Timeout <= 0 {
+		o.Timeout = 30 * time.Second
+	}
+	if o.MaxAttempts <= 0 {
+		o.MaxAttempts = 5
+	}
+	if o.BaseDelay <= 0 {
+		o.BaseDelay = 500 * time.Millisecond
+	}
+	if o.MaxDelay <= 0 {
+		o.MaxDelay = 15 * time.Second
+	}
+	return o
+}
 
 // Client is a Mattermost API client. Auth mirrors _setup_session:
 // the api_token cookie string is sent back as a Cookie header plus
@@ -16,11 +44,18 @@ type Client struct {
 	base    string
 	cookies string
 	http    *http.Client
+	opts    ClientOptions
 }
 
 // NewClient builds a client for apiURL (any trailing-slash form accepted)
 // with the raw api_token cookie string.
 func NewClient(apiURL, apiToken string) *Client {
+	return NewClientWithOptions(apiURL, apiToken, ClientOptions{})
+}
+
+// NewClientWithOptions is NewClient with explicit retry/timeout settings.
+func NewClientWithOptions(apiURL, apiToken string, opts ClientOptions) *Client {
+	opts = opts.withDefaults()
 	base := apiURL
 	if base != "" && !strings.HasSuffix(base, "/") {
 		base += "/"
@@ -28,7 +63,8 @@ func NewClient(apiURL, apiToken string) *Client {
 	return &Client{
 		base:    base,
 		cookies: buildCookieHeader(apiToken),
-		http:    &http.Client{Timeout: 30 * time.Second},
+		http:    &http.Client{Timeout: opts.Timeout},
+		opts:    opts,
 	}
 }
 
@@ -56,20 +92,72 @@ func cookieValue(header, name string) string {
 }
 
 // Get performs a GET request, returning the body and HTTP status.
-// Statuses >= 400 are errors, except callers may treat 404 specially.
-func (c *Client) Get(path string, params map[string]string) ([]byte, int, error) {
+//
+// 429 and 5xx responses are retried with exponential backoff, honouring
+// Retry-After; 401, 403 and 404 are returned immediately as typed errors.
+// Cancelling ctx aborts the request, the backoff sleep and any retry.
+func (c *Client) Get(ctx context.Context, path string, params map[string]string) ([]byte, int, error) {
 	u, err := url.Parse(c.base + path)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, &Error{Kind: KindConfig, Op: path, Err: err}
 	}
 	q := u.Query()
 	for k, v := range params {
 		q.Set(k, v)
 	}
 	u.RawQuery = q.Encode()
-	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+
+	if err := ctx.Err(); err != nil {
+		return nil, 0, &Error{Kind: KindCancelled, Op: path, Err: err}
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= c.opts.MaxAttempts; attempt++ {
+		body, status, retryAfter, err := c.do(ctx, path, u.String())
+		if err != nil {
+			lastErr = err
+			if IsCancelled(err) {
+				return nil, status, err
+			}
+			if attempt == c.opts.MaxAttempts || !isRetryableKind(KindOf(err)) {
+				return nil, status, err
+			}
+			if err := sleepCtx(ctx, c.backoff(attempt)); err != nil {
+				return nil, status, &Error{Kind: KindCancelled, Op: path, Err: err}
+			}
+			continue
+		}
+		if status >= 200 && status < 300 {
+			return body, status, nil
+		}
+		kind := classifyStatus(status)
+		lastErr = &Error{Kind: kind, Op: path, StatusCode: status}
+		if !isRetryableKind(kind) || attempt == c.opts.MaxAttempts {
+			return body, status, lastErr
+		}
+		wait := retryAfter
+		if wait <= 0 {
+			wait = c.backoff(attempt)
+		}
+		if wait > c.opts.MaxDelay {
+			wait = c.opts.MaxDelay
+		}
+		if err := sleepCtx(ctx, wait); err != nil {
+			return body, status, &Error{Kind: KindCancelled, Op: path, Err: err}
+		}
+	}
+	return nil, 0, lastErr
+}
+
+// do performs one HTTP round trip and classifies transport failures. Each
+// attempt gets its own request deadline so a hung connection cannot pin the
+// whole run.
+func (c *Client) do(ctx context.Context, path, rawURL string) ([]byte, int, time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, &Error{Kind: KindConfig, Op: path, Err: err}
 	}
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Language", "ru")
@@ -93,15 +181,84 @@ func (c *Client) Get(path string, params map[string]string) ([]byte, int, error)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, err
+		if ctx.Err() != nil {
+			return nil, 0, 0, &Error{Kind: KindCancelled, Op: path, Err: ctx.Err()}
+		}
+		if isTimeout(err) {
+			return nil, 0, 0, &Error{Kind: KindTimeout, Op: path, Err: err}
+		}
+		return nil, 0, 0, &Error{Kind: KindTransport, Op: path, Err: err}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
 	if err != nil {
-		return nil, resp.StatusCode, err
+		if ctx.Err() != nil {
+			return nil, resp.StatusCode, 0, &Error{Kind: KindCancelled, Op: path, Err: ctx.Err()}
+		}
+		return nil, resp.StatusCode, 0, &Error{Kind: KindTransport, Op: path, Err: err}
 	}
-	if resp.StatusCode >= 400 {
-		return body, resp.StatusCode, fmt.Errorf("GET %s: HTTP %d", path, resp.StatusCode)
+	return body, resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), nil
+}
+
+type timeoutError interface{ Timeout() bool }
+
+func isTimeout(err error) bool {
+	var t timeoutError
+	return errors.As(err, &t) && t.Timeout()
+}
+
+func isRetryableKind(k Kind) bool {
+	return k == KindRateLimit || k == KindServer || k == KindTransport || k == KindTimeout
+}
+
+// backoff returns the delay before the given attempt (1-based).
+func (c *Client) backoff(attempt int) time.Duration {
+	d := c.opts.BaseDelay << (attempt - 1)
+	if d <= 0 || d > c.opts.MaxDelay {
+		d = c.opts.MaxDelay
 	}
-	return body, resp.StatusCode, nil
+	return d
+}
+
+// parseRetryAfter accepts both the seconds form and the HTTP-date form.
+func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// sleepCtx sleeps for d unless ctx is cancelled first.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// ErrorPrefix formats a short status for logs.
+func ErrorPrefix(err error) string {
+	if k := KindOf(err); k != "" {
+		return fmt.Sprintf("[%s] %v", k, err)
+	}
+	return err.Error()
 }

@@ -1,33 +1,127 @@
 package sync
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
-	"sync"
 	"time"
 
 	"mm-history-dump-go/internal/config"
 	"mm-history-dump-go/internal/export"
+	"mm-history-dump-go/internal/job"
 	"mm-history-dump-go/internal/mm"
 	"mm-history-dump-go/internal/store"
 )
 
 // Syncer runs the --fetch-all pipeline. It mirrors the state carried by
-// MattermostParser: config, SQLite store and the API client.
+// MattermostParser: config, SQLite store, API client and the optional job
+// status tracker.
 type Syncer struct {
-	cfg    *config.Config
-	db     *store.DB
-	client *mm.Client
+	cfg     *config.Config
+	db      *store.DB
+	client  *mm.Client
+	tracker *job.Tracker
+}
+
+// Options controls one FetchAll run.
+type Options struct {
+	SkipThreads bool
+	// Full ignores channel checkpoints, so every channel is re-scanned from
+	// the newest post. Incremental runs stop at the first page with no fresh
+	// posts.
+	Full bool
 }
 
 // New builds a Syncer from an already-opened store.
 func New(cfg *config.Config, db *store.DB) *Syncer {
 	return &Syncer{cfg: cfg, db: db, client: mm.NewClient(cfg.APIURL, cfg.APIToken)}
+}
+
+// NewWithClient builds a Syncer with a caller-provided API client (tests use
+// it to shorten retry delays).
+func NewWithClient(cfg *config.Config, db *store.DB, client *mm.Client) *Syncer {
+	return &Syncer{cfg: cfg, db: db, client: client}
+}
+
+// WithTracker attaches a job status tracker; nil disables status reporting.
+func (s *Syncer) WithTracker(t *job.Tracker) *Syncer {
+	s.tracker = t
+	return s
+}
+
+func (s *Syncer) stage(st job.Stage) {
+	if s.tracker != nil {
+		if err := s.tracker.SetStage(st); err != nil {
+			log.Printf("Не удалось записать статус задачи: %v", err)
+		}
+	}
+}
+
+func (s *Syncer) addCoverage(c job.Coverage) {
+	if s.tracker != nil {
+		if err := s.tracker.AddCoverage(c); err != nil {
+			log.Printf("Не удалось записать статус задачи: %v", err)
+		}
+	}
+}
+
+func (s *Syncer) bumpCounters(f func(*job.Counters)) {
+	if s.tracker == nil {
+		return
+	}
+	c := s.tracker.Snapshot().Counters
+	f(&c)
+	if err := s.tracker.SetCounters(c); err != nil {
+		log.Printf("Не удалось записать статус задачи: %v", err)
+	}
+}
+
+// maxChannelPages and maxThreadPages apply the config guard with defaults so
+// a zero-value Config (tests, library use) still behaves sanely.
+func (s *Syncer) maxChannelPages() int {
+	if s.cfg.MaxPagesPerChannel > 0 {
+		return s.cfg.MaxPagesPerChannel
+	}
+	return 200
+}
+
+func (s *Syncer) maxThreadPages() int {
+	if s.cfg.MaxPagesPerThread > 0 {
+		return s.cfg.MaxPagesPerThread
+	}
+	return 2000
+}
+
+// finish writes the terminal job status and returns it with err.
+func (s *Syncer) finish(err error) (*job.Status, error) {
+	if s.tracker == nil {
+		return nil, err
+	}
+	state := job.StateSuccess
+	code := ""
+	msg := ""
+	if err != nil {
+		state = job.StateError
+		code = mm.CodeOf(err)
+		msg = err.Error()
+		if mm.IsCancelled(err) {
+			state = job.StateCancelled
+			msg = "остановлено по запросу"
+		}
+	} else if s.tracker.CoverageHasProblem() {
+		state = job.StatePartial
+	}
+	st, ferr := s.tracker.FinishCode(state, code, msg)
+	if ferr != nil {
+		log.Printf("Не удалось записать статус задачи: %v", ferr)
+	}
+	return st, err
 }
 
 func displayName(ch mm.ChannelInfo) string {
@@ -40,19 +134,17 @@ func displayName(ch mm.ChannelInfo) string {
 	return ch.ID
 }
 
-// fetchTeams loads teams with optional DB/file persistence,
-// mirroring fetch_teams_api.
-func (s *Syncer) fetchTeams(saveToDB bool) ([]mm.TeamInfo, error) {
+// fetchTeams loads the teams the current user belongs to with optional DB/file
+// persistence, mirroring fetch_teams_api.
+func (s *Syncer) fetchTeams(ctx context.Context, saveToDB bool) ([]mm.TeamInfo, error) {
 	log.Println("Получение информации о командах через API...")
-	body, _, err := s.client.Get("users/me/teams", nil)
+	body, _, err := s.client.Get(ctx, "users/me/teams", nil)
 	if err != nil {
-		log.Printf("Ошибка при получении команд: %v", err)
-		return nil, nil
+		return nil, fmt.Errorf("получение команд: %w", err)
 	}
 	var raws []json.RawMessage
 	if err := json.Unmarshal(body, &raws); err != nil {
-		log.Printf("Ошибка при получении команд: %v", err)
-		return nil, nil
+		return nil, fmt.Errorf("получение команд: %w", mm.DecodeErr("users/me/teams", err))
 	}
 	teams := make([]mm.TeamInfo, 0, len(raws))
 	for _, r := range raws {
@@ -87,54 +179,44 @@ func (s *Syncer) fetchTeams(saveToDB bool) ([]mm.TeamInfo, error) {
 }
 
 // GetMe returns the current user id, mirroring get_user_me_api.
-func (s *Syncer) GetMe() (string, error) {
-	body, _, err := s.client.Get("users/me", nil)
+func (s *Syncer) GetMe(ctx context.Context) (string, error) {
+	body, _, err := s.client.Get(ctx, "users/me", nil)
 	if err != nil {
-		log.Printf("Ошибка при получении информации о текущем пользователе: %v", err)
-		return "", nil
+		return "", fmt.Errorf("получение текущего пользователя: %w", err)
 	}
 	var me struct {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(body, &me); err != nil {
-		log.Printf("Ошибка при получении информации о текущем пользователе: %v", err)
-		return "", nil
+		return "", fmt.Errorf("получение текущего пользователя: %w", mm.DecodeErr("users/me", err))
 	}
 	return me.ID, nil
 }
 
-// GetUsers loads all members of teamID (fetching teams first when empty),
-// mirroring get_users_info_api. Users are upserted page by page and
-// data/users.json is rewritten when at least one user was found.
-func (s *Syncer) GetUsers(teamID string) (map[string]mm.UserInfo, error) {
-	if teamID == "" {
-		teams, err := s.fetchTeams(false)
-		if err != nil {
-			return nil, err
-		}
-		if len(teams) > 0 {
-			teamID = teams[0].ID
-		}
-	}
-	log.Println("Получение информации о пользователях через API...")
+// GetUsers loads all members of teamID, upserting page by page and rewriting
+// data/users.json. An empty teamID lists users across teams.
+func (s *Syncer) GetUsers(ctx context.Context, teamID string) (map[string]mm.UserInfo, error) {
+	log.Printf("Получение информации о пользователях команды %s через API...", teamID)
 	users := map[string]mm.UserInfo{}
 	var order []string
 	page := 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		params := map[string]string{"page": strconv.Itoa(page), "per_page": "100"}
 		if teamID != "" {
 			params["in_team"] = teamID
 			params["sort"] = ""
 		}
-		body, _, err := s.client.Get("users", params)
+		op := "users"
+		body, _, err := s.client.Get(ctx, op, params)
 		if err != nil {
-			log.Printf("Ошибка при получении пользователей: %v", err)
-			break
+			return nil, fmt.Errorf("получение пользователей: %w", err)
 		}
 		var batch []mm.UserInfo
 		if err := json.Unmarshal(body, &batch); err != nil {
-			log.Printf("Ошибка при получении пользователей: %v", err)
-			break
+			return nil, fmt.Errorf("получение пользователей: %w", mm.DecodeErr(op, err))
 		}
 		if len(batch) == 0 {
 			break
@@ -190,17 +272,15 @@ func timezoneText(raw json.RawMessage) string {
 }
 
 // FetchChannels loads the channel list, mirroring fetch_channels_api.
-func (s *Syncer) FetchChannels() ([]mm.ChannelInfo, error) {
+func (s *Syncer) FetchChannels(ctx context.Context) ([]mm.ChannelInfo, error) {
 	log.Println("Получение списка каналов через API...")
-	body, _, err := s.client.Get("users/me/channels", nil)
+	body, _, err := s.client.Get(ctx, "users/me/channels", nil)
 	if err != nil {
-		log.Printf("Ошибка при получении каналов: %v", err)
-		return nil, nil
+		return nil, fmt.Errorf("получение каналов: %w", err)
 	}
 	var raws []json.RawMessage
 	if err := json.Unmarshal(body, &raws); err != nil {
-		log.Printf("Ошибка парсинга JSON каналов: %v", err)
-		return nil, nil
+		return nil, fmt.Errorf("получение каналов: %w", mm.DecodeErr("users/me/channels", err))
 	}
 	channels := make([]mm.ChannelInfo, 0, len(raws))
 	for _, r := range raws {
@@ -221,10 +301,11 @@ func (s *Syncer) FetchChannels() ([]mm.ChannelInfo, error) {
 	return channels, nil
 }
 
-// FetchThreads loads followed threads (up to 1000 pages) with per-page
-// upserts, mirroring fetch_threads_api.
-func (s *Syncer) FetchThreads(teamID string) ([]mm.ThreadInfo, error) {
-	userID, err := s.GetMe()
+// FetchThreads loads followed threads for one team, upserting per page. The
+// page guard is max_pages_per_thread; hitting it is reported as a coverage
+// problem.
+func (s *Syncer) FetchThreads(ctx context.Context, teamID string) ([]mm.ThreadInfo, error) {
+	userID, err := s.GetMe(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -233,22 +314,30 @@ func (s *Syncer) FetchThreads(teamID string) ([]mm.ThreadInfo, error) {
 	}
 	log.Printf("Получение информации о тредах команды %s...", teamID)
 	var threads []mm.ThreadInfo
-	for page := 0; page < 1000; page++ {
-		body, _, err := s.client.Get(
-			fmt.Sprintf("users/%s/teams/%s/threads", userID, teamID),
-			map[string]string{
-				"page": strconv.Itoa(page), "per_page": "100",
-				"extended": "true", "deleted": "true",
-				"unread": "false", "since": "0",
+	for page := 0; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if page >= s.maxThreadPages() {
+			s.addCoverage(job.Coverage{
+				Scope: "team", ID: teamID, Status: job.CoveragePageCap,
+				Error: "достигнут лимит страниц списка тредов",
 			})
-		if err != nil {
-			log.Printf("Ошибка при получении тредов (страница %d): %v", page, err)
+			log.Printf("Достигнут лимит страниц списка тредов команды %s", teamID)
 			break
+		}
+		op := fmt.Sprintf("users/%s/teams/%s/threads", userID, teamID)
+		body, _, err := s.client.Get(ctx, op, map[string]string{
+			"page": strconv.Itoa(page), "per_page": "100",
+			"extended": "true", "deleted": "true",
+			"unread": "false", "since": "0",
+		})
+		if err != nil {
+			return nil, fmt.Errorf("получение тредов: %w", err)
 		}
 		var resp mm.ThreadsResponse
 		if err := json.Unmarshal(body, &resp); err != nil {
-			log.Printf("Неожиданная ошибка при получении тредов (страница %d): %v", page, err)
-			break
+			return nil, fmt.Errorf("получение тредов: %w", mm.DecodeErr(op, err))
 		}
 		if len(resp.Threads) == 0 {
 			break
@@ -280,20 +369,22 @@ func (s *Syncer) FetchThreads(teamID string) ([]mm.ThreadInfo, error) {
 
 // FetchChannelMembers loads all members of a channel with per-page upserts,
 // mirroring fetch_channel_members_api.
-func (s *Syncer) FetchChannelMembers(channelID string) ([]mm.MemberInfo, error) {
+func (s *Syncer) FetchChannelMembers(ctx context.Context, channelID string) ([]mm.MemberInfo, error) {
 	var members []mm.MemberInfo
 	for page := 0; ; page++ {
-		body, _, err := s.client.Get("channels/"+channelID+"/members", map[string]string{
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		op := "channels/" + channelID + "/members"
+		body, _, err := s.client.Get(ctx, op, map[string]string{
 			"page": strconv.Itoa(page), "per_page": "100",
 		})
 		if err != nil {
-			log.Printf("Ошибка при получении участников канала %s: %v", channelID, err)
-			break
+			return nil, fmt.Errorf("получение участников канала: %w", err)
 		}
 		var batch []mm.MemberInfo
 		if err := json.Unmarshal(body, &batch); err != nil {
-			log.Printf("Ошибка при получении участников канала %s: %v", channelID, err)
-			break
+			return nil, fmt.Errorf("получение участников канала: %w", mm.DecodeErr(op, err))
 		}
 		if len(batch) == 0 {
 			break
@@ -321,18 +412,24 @@ func (s *Syncer) FetchChannelMembers(channelID string) ([]mm.MemberInfo, error) 
 }
 
 // FetchChannelPosts pulls one channel's posts (newest first) with checkpoint
-// filtering and progress dumps on statuses progress/error/final.
-// It mirrors fetch_channel_posts_api (max_pages=200, per_page=200).
-func (s *Syncer) FetchChannelPosts(channelID, channelName string, users map[string]mm.UserInfo) []export.Record {
+// filtering and progress dumps on statuses progress/error. capHit reports that
+// the page guard stopped the scan before the end of the channel.
+func (s *Syncer) FetchChannelPosts(ctx context.Context, channelID, channelName string, users map[string]mm.UserInfo, full bool) (records []export.Record, capHit bool, err error) {
 	checkpoint, _, err := s.db.GetCheckpoint(channelID)
 	if err != nil {
-		log.Printf("Ошибка при запросе страницы 0: %v", err)
-		return nil
+		return nil, false, err
 	}
-	var all []export.Record
 	beforeID := ""
 	page := 0
-	for page < 200 {
+	for {
+		if cerr := ctx.Err(); cerr != nil {
+			return records, false, cerr
+		}
+		if page >= s.maxChannelPages() {
+			capHit = true
+			log.Printf("Достигнут лимит страниц канала %s (%d)", channelName, s.maxChannelPages())
+			break
+		}
 		params := map[string]string{
 			"per_page": "200", "skipFetchThreads": "false",
 			"collapsedThreads": "true", "collapsedThreadsExtended": "false",
@@ -342,22 +439,21 @@ func (s *Syncer) FetchChannelPosts(channelID, channelName string, users map[stri
 		} else {
 			params["page"] = "0"
 		}
-		fmt.Printf("Получение сообщений канала %s (%s) через API...\n", channelID, channelName)
-		body, _, err := s.client.Get("channels/"+channelID+"/posts", params)
-		if err != nil {
-			fmt.Printf("Ошибка при запросе страницы %d: %v\n", page, err)
-			if len(all) > 0 {
-				_ = s.SaveProgress(channelID, channelName, all, page, "error")
+		op := "channels/" + channelID + "/posts"
+		log.Printf("Получение сообщений канала %s (%s), страница %d...", channelID, channelName, page)
+		body, _, gerr := s.client.Get(ctx, op, params)
+		if gerr != nil {
+			if len(records) > 0 {
+				_ = s.SaveProgress(channelID, channelName, records, page, "error")
 			}
-			break
+			return records, false, fmt.Errorf("сообщения канала %s: %w", channelID, gerr)
 		}
 		var resp mm.ChannelPosts
-		if err := json.Unmarshal(body, &resp); err != nil {
-			fmt.Printf("Ошибка парсинга JSON: %v\n", err)
-			if len(all) > 0 {
-				_ = s.SaveProgress(channelID, channelName, all, page, "error")
+		if derr := json.Unmarshal(body, &resp); derr != nil {
+			if len(records) > 0 {
+				_ = s.SaveProgress(channelID, channelName, records, page, "error")
 			}
-			break
+			return records, false, fmt.Errorf("сообщения канала %s: %w", channelID, mm.DecodeErr(op, derr))
 		}
 		if len(resp.Order) == 0 {
 			break
@@ -369,73 +465,87 @@ func (s *Syncer) FetchChannelPosts(channelID, channelName string, users map[stri
 			}
 		}
 		filtered := pagePosts
-		if checkpoint > 0 {
-			filtered = filtered[:0]
+		if checkpoint > 0 && !full {
+			filtered = pagePosts[:0]
 			for _, p := range pagePosts {
-				fresh := p.CreateAt
-				if p.UpdateAt > fresh {
-					fresh = p.UpdateAt
-				}
-				if p.EditAt > fresh {
-					fresh = p.EditAt
-				}
-				if fresh > checkpoint {
+				if postFreshness(p) > checkpoint {
 					filtered = append(filtered, p)
 				}
 			}
 		}
-		all = append(all, ConvertPosts(filtered, channelID, channelName, users)...)
-		if page > 0 && (page%10 == 0 || len(all)%300 == 0) {
-			_ = s.SaveProgress(channelID, channelName, all, page, "progress")
+		records = append(records, ConvertPosts(filtered, channelID, channelName, users)...)
+		if page > 0 && (page%10 == 0 || len(records)%300 == 0) {
+			_ = s.SaveProgress(channelID, channelName, records, page, "progress")
 		}
 		if len(pagePosts) > 0 {
 			beforeID = pagePosts[len(pagePosts)-1].ID
 		}
 		page++
-		if checkpoint > 0 && len(filtered) < len(pagePosts) {
+		if checkpoint > 0 && !full && len(filtered) == 0 {
 			break
 		}
 	}
-	if len(all) > 0 {
-		_ = s.SaveProgress(channelID, channelName, all, page, "final")
-		fmt.Printf("Всего получено %d сообщений\n", len(all))
+	if len(records) > 0 {
+		_ = s.SaveProgress(channelID, channelName, records, page, "final")
+		log.Printf("Канал %s: получено %d сообщений", channelName, len(records))
 	}
-	return all
+	return records, capHit, nil
 }
 
-// FetchThreadPostsRaw loads a whole thread newest-first, mirroring
-// _fetch_thread_posts_api_raw (per_page=200, max 2000 pages).
-// A 404 means the root was deleted.
-func (s *Syncer) FetchThreadPostsRaw(rootID, channelID, channelName string, users map[string]mm.UserInfo) ([]export.Record, bool) {
+// postFreshness is the newest of create/update/edit timestamps.
+func postFreshness(p mm.Post) int64 {
+	fresh := p.CreateAt
+	if p.UpdateAt > fresh {
+		fresh = p.UpdateAt
+	}
+	if p.EditAt > fresh {
+		fresh = p.EditAt
+	}
+	return fresh
+}
+
+// FetchThreadPostsRaw loads a whole thread newest-first. A 404 means the root
+// was deleted; capped reports the max_pages_per_thread guard.
+func (s *Syncer) FetchThreadPostsRaw(ctx context.Context, rootID, channelID, channelName string, users map[string]mm.UserInfo) (recs []export.Record, deleted, capped bool, err error) {
 	byID := map[string]mm.Post{}
+	order := make([]string, 0, 8)
 	fromPost, fromCreate := "", int64(0)
-	for page := 0; page < 2000; page++ {
+	page := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, false, err
+		}
+		if page >= s.maxThreadPages() {
+			capped = true
+			log.Printf("Достигнут лимит страниц треда %s (%d)", rootID, s.maxThreadPages())
+			break
+		}
 		params := map[string]string{"perPage": "200"}
 		if fromPost != "" && fromCreate != 0 {
 			params["fromPost"] = fromPost
 			params["fromCreateAt"] = strconv.FormatInt(fromCreate, 10)
 			params["direction"] = "down"
 		}
-		body, status, err := s.client.Get("posts/"+rootID+"/thread", params)
-		if err != nil {
+		body, status, gerr := s.client.Get(ctx, "posts/"+rootID+"/thread", params)
+		if gerr != nil {
 			if status == 404 {
-				return nil, true
+				return nil, true, false, nil
 			}
-			log.Printf("Ошибка при получении треда %s (стр %d): %v", rootID, page, err)
-			break
+			return nil, false, false, fmt.Errorf("тред %s: %w", rootID, gerr)
 		}
 		var resp mm.ThreadResponse
-		if err := json.Unmarshal(body, &resp); err != nil {
-			log.Printf("Ошибка при получении треда %s (стр %d): %v", rootID, page, err)
-			break
+		if derr := json.Unmarshal(body, &resp); derr != nil {
+			return nil, false, false, fmt.Errorf("тред %s: %w", rootID, mm.DecodeErr("posts/"+rootID+"/thread", derr))
 		}
 		added := 0
 		for pid, p := range resp.Posts {
 			if _, seen := byID[pid]; !seen {
 				added++
+				order = append(order, pid)
 			}
 			byID[pid] = p
 		}
+		page++
 		if !resp.HasNext || len(resp.Order) == 0 || added == 0 {
 			break
 		}
@@ -447,104 +557,84 @@ func (s *Syncer) FetchThreadPostsRaw(rootID, channelID, channelName string, user
 		fromPost, fromCreate = last, lastPost.CreateAt
 	}
 	posts := make([]mm.Post, 0, len(byID))
-	for _, p := range byID {
-		posts = append(posts, p)
+	for _, pid := range order {
+		posts = append(posts, byID[pid])
 	}
-	return ConvertPosts(posts, channelID, channelName, users), false
+	return ConvertPosts(posts, channelID, channelName, users), false, capped, nil
 }
 
-// threadResult carries one worker's outcome to the collector goroutine.
-type threadResult struct {
-	rootID  string
-	records []export.Record
-	deleted bool
-}
-
-// SyncMissingThreads backfills replies for roots missing from the DB using
-// 8 workers; only the collector touches SQLite. It mirrors
-// sync_all_missing_threads.
-func (s *Syncer) SyncMissingThreads(users map[string]mm.UserInfo) int {
-	roots, err := s.db.MissingThreadRoots()
+// SyncMissingThreads backfills replies for roots whose thread row is missing
+// or stale, then stamps each completed thread. It runs sequentially and
+// honours ctx between roots.
+func (s *Syncer) SyncMissingThreads(ctx context.Context, users map[string]mm.UserInfo) (int, int, error) {
+	roots, err := s.db.ThreadRootsToSync()
 	if err != nil {
-		log.Printf("Ошибка при обработке треда: %v", err)
-		return 0
+		return 0, 0, err
 	}
 	if len(roots) == 0 {
 		log.Println("Все треды в БД уже полностью синхронизированы!")
-		return 0
+		return 0, 0, nil
 	}
 	total := len(roots)
-	log.Printf("Найдено %d тредов с недостающими ответами. Запуск параллельной выгрузки (8 потоков)...", total)
+	log.Printf("Найдено %d тредов для досинхронизации...", total)
 
-	jobs := make(chan store.ThreadRoot, len(roots))
-	results := make(chan threadResult, len(roots))
-	for _, r := range roots {
-		jobs <- r
-	}
-	close(jobs)
-
-	var wg sync.WaitGroup
-	for w := 0; w < 8; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for root := range jobs {
-				name := root.ChannelName
-				if name == "" {
-					name = root.ChannelID
-				}
-				recs, deleted := s.FetchThreadPostsRaw(root.RootID, root.ChannelID, name, users)
-				results <- threadResult{rootID: root.RootID, records: recs, deleted: deleted}
+	syncedThreads, syncedPosts := 0, 0
+	for i, root := range roots {
+		if err := ctx.Err(); err != nil {
+			return syncedThreads, syncedPosts, err
+		}
+		name := root.ChannelName
+		if name == "" {
+			name = root.ChannelID
+		}
+		recs, deleted, capped, err := s.FetchThreadPostsRaw(ctx, root.RootID, root.ChannelID, name, users)
+		if err != nil {
+			if mm.IsCancelled(err) || mm.IsAuth(err) {
+				return syncedThreads, syncedPosts, err
 			}
-		}()
-	}
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	synced := 0
-	var batch []export.Record
-	var deletedIDs []string
-	done := 0
-	for res := range results {
-		done++
-		if res.deleted {
-			deletedIDs = append(deletedIDs, res.rootID)
+			log.Printf("Ошибка треда %s: %s", root.RootID, mm.ErrorPrefix(err))
+			s.addCoverage(job.Coverage{
+				Scope: "thread", ID: root.RootID, Status: job.CoverageError,
+				ErrorCode: mm.CodeOf(err), Error: err.Error(),
+			})
+			continue
 		}
-		if len(res.records) > 0 {
-			batch = append(batch, res.records...)
-		}
-		if len(batch) >= 500 || done == total {
-			if len(batch) > 0 {
-				msgs := recordsToMessages(batch)
-				if err := s.db.UpsertMessages(msgs); err != nil {
-					log.Printf("Ошибка при обработке треда: %v", err)
-				} else {
-					synced += len(batch)
-				}
-				batch = nil
+		if deleted {
+			if err := s.db.MarkPostDeleted(root.RootID, time.Now().UnixMilli()); err != nil {
+				log.Printf("Ошибка пометки удалённого треда %s: %v", root.RootID, err)
 			}
+			s.addCoverage(job.Coverage{
+				Scope: "thread", ID: root.RootID, Status: job.CoverageDeleted,
+			})
+			continue
 		}
-		if len(deletedIDs) > 0 && (len(deletedIDs) >= 100 || done == total) {
-			nowMs := time.Now().UnixMilli()
-			for _, id := range deletedIDs {
-				if err := s.db.MarkPostDeleted(id, nowMs); err != nil {
-					log.Printf("Ошибка при обработке треда: %v", err)
-				}
+		if len(recs) > 0 {
+			if err := s.db.UpsertMessages(recordsToMessages(recs)); err != nil {
+				return syncedThreads, syncedPosts, err
 			}
-			deletedIDs = nil
+			syncedPosts += len(recs)
 		}
-		if done%10 == 0 || done == total {
-			log.Printf("Синхронизировано тредов: %d/%d (%d%%)", done, total, done*100/total)
+		if capped {
+			s.addCoverage(job.Coverage{
+				Scope: "thread", ID: root.RootID, Status: job.CoveragePageCap,
+				Error: "достигнут лимит страниц треда", Posts: len(recs),
+			})
+		} else if err := s.db.MarkThreadSynced(root.RootID, root.ChannelID, root.Expected, root.LastReplyAt); err != nil {
+			return syncedThreads, syncedPosts, err
+		}
+		syncedThreads++
+		s.bumpCounters(func(c *job.Counters) { c.Threads++ })
+		if (i+1)%10 == 0 || i+1 == total {
+			log.Printf("Синхронизировано тредов: %d/%d", i+1, total)
 		}
 	}
-	log.Printf("Синхронизация тредов завершена! Загружено %d записей ответов.", synced)
-	return synced
+	log.Printf("Синхронизация тредов завершена! Загружено %d записей ответов.", syncedPosts)
+	return syncedThreads, syncedPosts, nil
 }
 
 // SaveProgress writes the intermediate JSON+TSV pair for a channel page,
-// mirroring save_progress (statuses: progress, error, final).
+// mirroring save_progress (statuses: progress, error, final). These files are
+// observability artefacts: resume re-reads the channel instead of merging them.
 func (s *Syncer) SaveProgress(channelID, channelName string, records []export.Record, page int, status string) error {
 	if len(records) == 0 {
 		return nil
@@ -673,82 +763,174 @@ func (s *Syncer) PersistChannel(channelID, channelName string, records []export.
 	return nil
 }
 
-// FetchAll mirrors fetch_all_data_api (without the publish step, which is
-// outside the port scope): teams, users, channels, threads, per-channel
-// posts with progress resume, then missing-thread backfill.
-func (s *Syncer) FetchAll(skipThreads bool) error {
+// FetchAll mirrors fetch_all_data_api: credentials check, discovery of all
+// authorized teams, users and channels, per-channel posts, then thread
+// backfill. Per-channel failures are recorded as coverage and leave the run
+// partial_success; auth failures abort.
+func (s *Syncer) FetchAll(ctx context.Context, opt Options) (*job.Status, error) {
+	if s.tracker != nil {
+		s.tracker.Begin()
+	}
+	s.stage(job.StageValidateCredentials)
 	log.Println("Начало полного извлечения данных Mattermost...")
-	teams, err := s.fetchTeams(true)
+
+	me, err := s.GetMe(ctx)
 	if err != nil {
-		return err
+		return s.finish(err)
+	}
+	if me == "" {
+		return s.finish(errors.New("пустой идентификатор текущего пользователя"))
+	}
+
+	s.stage(job.StageDiscover)
+	teams, err := s.fetchTeams(ctx, true)
+	if err != nil {
+		return s.finish(err)
 	}
 	if len(teams) == 0 {
-		log.Println("Не удалось получить команды")
-		return nil
+		return s.finish(errors.New("у текущего пользователя нет ни одной команды"))
 	}
-	teamID := teams[0].ID
-	teamName := teams[0].DisplayName
-	if teamName == "" {
-		teamName = teamID
-	}
-	log.Printf("Работаем с командой: %s", teamName)
+	s.bumpCounters(func(c *job.Counters) { c.Teams = len(teams) })
+	log.Printf("Работаем с %d командами: %s", len(teams), teamNames(teams))
 
-	users, err := s.GetUsers(teamID)
-	if err != nil {
-		return err
+	users := map[string]mm.UserInfo{}
+	for _, team := range teams {
+		if err := ctx.Err(); err != nil {
+			return s.finish(err)
+		}
+		tu, err := s.GetUsers(ctx, team.ID)
+		if err != nil {
+			if mm.IsAuth(err) || mm.IsCancelled(err) {
+				return s.finish(err)
+			}
+			log.Printf("Команда %s: не удалось получить пользователей: %s", team.ID, mm.ErrorPrefix(err))
+			s.addCoverage(job.Coverage{
+				Scope: "team", ID: team.ID, Name: team.DisplayName,
+				Status: job.CoverageError, ErrorCode: mm.CodeOf(err), Error: err.Error(),
+			})
+			continue
+		}
+		for id, u := range tu {
+			users[id] = u
+		}
 	}
+	s.bumpCounters(func(c *job.Counters) { c.Users = len(users) })
 	log.Printf("Загружено %d пользователей", len(users))
 
-	channels, err := s.FetchChannels()
+	s.stage(job.StageFetchChannels)
+	channels, err := s.FetchChannels(ctx)
 	if err != nil {
-		return err
+		return s.finish(err)
 	}
+	s.bumpCounters(func(c *job.Counters) { c.Channels = len(channels) })
 	log.Printf("Загружено %d каналов", len(channels))
 
-	if !skipThreads {
-		if _, err := s.FetchThreads(teamID); err != nil {
-			return err
-		}
-	} else {
+	if opt.SkipThreads {
 		log.Println("Пропуск загрузки тредов (--skip-threads)")
+	} else {
+		for _, team := range teams {
+			if err := ctx.Err(); err != nil {
+				return s.finish(err)
+			}
+			if _, err := s.FetchThreads(ctx, team.ID); err != nil {
+				if mm.IsAuth(err) || mm.IsCancelled(err) {
+					return s.finish(err)
+				}
+				log.Printf("Команда %s: не удалось получить треды: %s", team.ID, mm.ErrorPrefix(err))
+				s.addCoverage(job.Coverage{
+					Scope: "team", ID: team.ID, Name: team.DisplayName,
+					Status: job.CoverageError, ErrorCode: mm.CodeOf(err), Error: err.Error(),
+				})
+			}
+		}
 	}
 
+	s.stage(job.StageFetchMessages)
 	for i, ch := range channels {
+		if err := ctx.Err(); err != nil {
+			return s.finish(err)
+		}
 		name := displayName(ch)
 		log.Printf("\n[%d/%d] Обработка канала: %s", i+1, len(channels), name)
 		if err := s.db.UpsertChannel(store.Channel{
 			ID: ch.ID, CreateAt: ch.CreateAt, UpdateAt: ch.UpdateAt,
-			DeleteAt: ch.DeleteAt, TeamID: teamID, Type: ch.Type,
+			DeleteAt: ch.DeleteAt, TeamID: ch.TeamID, Type: ch.Type,
 			DisplayName: ch.DisplayName, Name: ch.Name, Header: ch.Header,
 			Purpose: ch.Purpose, LastPostAt: ch.LastPostAt,
 			TotalMsgCount: ch.TotalMsgCount, TotalMsgCountRoot: ch.TotalMsgCountRoot,
 			CreatorID: ch.CreatorID,
 		}); err != nil {
-			return err
+			return s.finish(err)
 		}
 		postName := ch.Name
 		if postName == "" {
 			postName = ch.ID
 		}
-		if _, err := s.FetchChannelMembers(ch.ID); err != nil {
-			return err
-		}
-		records := s.FetchChannelPosts(ch.ID, postName, users)
-		if progress := s.CollectProgressRecords(ch.ID); len(progress) > 0 {
-			records = export.Deduplicate(progress)
-		}
-		if len(records) > 0 {
-			if err := s.PersistChannel(ch.ID, postName, records); err != nil {
-				return err
+		if _, err := s.FetchChannelMembers(ctx, ch.ID); err != nil {
+			if mm.IsAuth(err) || mm.IsCancelled(err) {
+				return s.finish(err)
 			}
-			log.Printf("Канал %s: сохранено %d сообщений", name, len(records))
+			log.Printf("Канал %s: участники не загружены: %s", ch.ID, mm.ErrorPrefix(err))
+			s.addCoverage(job.Coverage{
+				Scope: "channel", ID: ch.ID, Name: name,
+				Status: job.CoverageError, ErrorCode: mm.CodeOf(err), Error: err.Error(),
+			})
+		}
+		records, capHit, err := s.FetchChannelPosts(ctx, ch.ID, postName, users, opt.Full)
+		if err != nil {
+			if mm.IsAuth(err) || mm.IsCancelled(err) {
+				return s.finish(err)
+			}
+			log.Printf("Канал %s: сообщения не загружены: %s", ch.ID, mm.ErrorPrefix(err))
+			s.addCoverage(job.Coverage{
+				Scope: "channel", ID: ch.ID, Name: name,
+				Status: job.CoverageError, ErrorCode: mm.CodeOf(err), Error: err.Error(),
+			})
+			continue
+		}
+		if capHit {
+			s.addCoverage(job.Coverage{
+				Scope: "channel", ID: ch.ID, Name: name,
+				Status: job.CoveragePageCap, Posts: len(records),
+				Error: fmt.Sprintf("достигнут лимит страниц канала (%d)", s.maxChannelPages()),
+			})
+		}
+		if len(records) == 0 {
+			continue
+		}
+		if err := s.PersistChannel(ch.ID, postName, records); err != nil {
+			return s.finish(err)
+		}
+		n := len(records)
+		s.bumpCounters(func(c *job.Counters) { c.Posts += n })
+		if !capHit {
+			s.addCoverage(job.Coverage{
+				Scope: "channel", ID: ch.ID, Name: name,
+				Status: job.CoverageOK, Posts: n,
+			})
 		}
 	}
 
-	if !skipThreads {
+	if !opt.SkipThreads {
+		s.stage(job.StageBackfillThreads)
 		log.Println("\nПроверка и досинхронизация всех оставшихся тредов...")
-		s.SyncMissingThreads(users)
+		if _, _, err := s.SyncMissingThreads(ctx, users); err != nil {
+			return s.finish(err)
+		}
 	}
+
 	log.Println("\nПолное извлечение данных завершено!")
-	return nil
+	return s.finish(nil)
+}
+
+func teamNames(teams []mm.TeamInfo) string {
+	names := make([]string, 0, len(teams))
+	for _, t := range teams {
+		n := t.DisplayName
+		if n == "" {
+			n = t.ID
+		}
+		names = append(names, n)
+	}
+	return fmt.Sprint(names)
 }
