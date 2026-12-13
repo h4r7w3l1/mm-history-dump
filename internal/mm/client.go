@@ -238,6 +238,12 @@ func parseRetryAfter(v string) (time.Duration, bool) {
 		if secs < 0 {
 			return 0, false
 		}
+		// Bound before the conversion: an absurd server value would overflow
+		// time.Duration and wrap into a tiny positive delay.
+		const maxRetryAfterSecs = 24 * 60 * 60
+		if secs > maxRetryAfterSecs {
+			secs = maxRetryAfterSecs
+		}
 		return time.Duration(secs) * time.Second, true
 	}
 	if t, err := http.ParseTime(v); err == nil {

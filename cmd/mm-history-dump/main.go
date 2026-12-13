@@ -57,6 +57,8 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "Ошибка:", err)
 		if _, ferr := tracker.FinishCode(job.StateError, "db_open_failed", err.Error()); ferr == nil {
 			log.Printf("Статус задачи: %s (файл: %s)", job.StateError, tracker.Path())
+		} else {
+			fmt.Fprintln(os.Stderr, "Не удалось записать статус задачи:", ferr)
 		}
 		return 1
 	}

@@ -42,6 +42,21 @@ func TestGetRetries5xxThenSucceeds(t *testing.T) {
 	}
 }
 
+func TestParseRetryAfterClampsOverflow(t *testing.T) {
+	// 999999999999 seconds would overflow time.Duration and wrap into a small
+	// positive delay; the parser must clamp instead.
+	d, ok := parseRetryAfter("999999999999")
+	if !ok {
+		t.Fatal("header present but not honoured")
+	}
+	if d != 24*time.Hour {
+		t.Fatalf("clamped delay = %v, want 24h", d)
+	}
+	if d, ok := parseRetryAfter("0"); !ok || d != 0 {
+		t.Fatalf("zero header = (%v, %v), want (0, true)", d, ok)
+	}
+}
+
 func TestGetHonoursRetryAfter(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

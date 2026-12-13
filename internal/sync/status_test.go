@@ -360,8 +360,11 @@ func TestIncrementalFetchesOnlyNewPosts(t *testing.T) {
 	if _, err := s.FetchAll(context.Background(), Options{SkipThreads: true}); err != nil {
 		t.Fatal(err)
 	}
-	if len(requested) != 2 {
-		t.Fatalf("first run page requests = %v, want page 0 and empty page 1", requested)
+	mu.Lock()
+	firstRequests := append([]string(nil), requested...)
+	mu.Unlock()
+	if len(firstRequests) != 2 {
+		t.Fatalf("first run page requests = %v, want page 0 and empty page 1", firstRequests)
 	}
 
 	mu.Lock()
