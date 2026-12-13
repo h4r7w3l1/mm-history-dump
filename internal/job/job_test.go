@@ -48,6 +48,9 @@ func TestTrackerWritesAndFinishes(t *testing.T) {
 	if got.JobID != id || got.Counters.Posts != 10 || len(got.Coverage) != 1 {
 		t.Fatalf("persisted status mismatch: %+v", got)
 	}
+	if got.ErrorCode != "rate_limited" || got.LastError != "cap hit" {
+		t.Fatalf("persisted error mismatch: code=%q err=%q", got.ErrorCode, got.LastError)
+	}
 	if got.StartedAt.IsZero() {
 		t.Fatal("started_at not set")
 	}
@@ -61,17 +64,21 @@ func TestTrackerWritesAndFinishes(t *testing.T) {
 
 func TestCoverageHasProblem(t *testing.T) {
 	dir := t.TempDir()
-	tr := NewTracker(dir, NewID())
-	tr.AddCoverage(Coverage{Scope: "channel", ID: "a", Status: CoverageOK})
-	if tr.CoverageHasProblem() {
+	ok := NewTracker(dir, NewID())
+	ok.AddCoverage(Coverage{Scope: "channel", ID: "a", Status: CoverageOK})
+	if ok.CoverageHasProblem() {
 		t.Fatal("ok coverage must not be a problem")
 	}
-	tr.AddCoverage(Coverage{Scope: "channel", ID: "b", Status: CoveragePageCap})
-	if !tr.CoverageHasProblem() {
+
+	capped := NewTracker(dir, NewID())
+	capped.AddCoverage(Coverage{Scope: "channel", ID: "b", Status: CoveragePageCap})
+	if !capped.CoverageHasProblem() {
 		t.Fatal("page cap must be a problem")
 	}
-	tr.AddCoverage(Coverage{Scope: "thread", ID: "t", Status: CoverageError})
-	if !tr.CoverageHasProblem() {
+
+	failed := NewTracker(dir, NewID())
+	failed.AddCoverage(Coverage{Scope: "thread", ID: "t", Status: CoverageError})
+	if !failed.CoverageHasProblem() {
 		t.Fatal("error coverage must be a problem")
 	}
 }

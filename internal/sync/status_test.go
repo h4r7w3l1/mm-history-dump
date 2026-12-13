@@ -3,11 +3,13 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,8 +34,9 @@ func post(id, root string, create int64, msg string, rc int64) map[string]any {
 }
 
 // baseMux serves teams/users/channels/me and the channel post pages supplied by
-// postsFor(page, before).
-func baseMux(t *testing.T, postsFor func(page int, before string) (map[string]any, []any), threadHits *int32) *httptest.Server {
+// postsFor(page, before). record, when given, is called for every channel post
+// request with the resolved page index and before cursor.
+func baseMux(t *testing.T, postsFor func(page int, before string) (map[string]any, []any), threadHits *int32, record ...func(page int, before string)) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v4/users/me/teams", func(w http.ResponseWriter, r *http.Request) {
@@ -66,13 +69,15 @@ func baseMux(t *testing.T, postsFor func(page int, before string) (map[string]an
 		writeJSON(w, map[string]any{"threads": []any{}})
 	})
 	mux.HandleFunc("/api/v4/channels/ch1/posts", func(w http.ResponseWriter, r *http.Request) {
+		before := r.URL.Query().Get("before")
 		page := 0
-		if p := r.URL.Query().Get("page"); p != "" {
-			page = 0
-		} else if r.URL.Query().Get("before") != "" {
+		if before != "" {
 			page = 1
 		}
-		posts, order := postsFor(page, r.URL.Query().Get("before"))
+		for _, rec := range record {
+			rec(page, before)
+		}
+		posts, order := postsFor(page, before)
 		writeJSON(w, map[string]any{"posts": posts, "order": order})
 	})
 	if threadHits != nil {
@@ -329,6 +334,13 @@ func TestThreadBackfillStampedOnce(t *testing.T) {
 
 func TestIncrementalFetchesOnlyNewPosts(t *testing.T) {
 	var withNewPost int32
+	var mu sync.Mutex
+	var requested []string
+	record := func(page int, before string) {
+		mu.Lock()
+		requested = append(requested, fmt.Sprintf("%d:%s", page, before))
+		mu.Unlock()
+	}
 	srv := baseMux(t, func(page int, before string) (map[string]any, []any) {
 		if page > 0 {
 			return emptyPage()
@@ -339,7 +351,7 @@ func TestIncrementalFetchesOnlyNewPosts(t *testing.T) {
 			order = []any{"reply3", "reply1", "root1"}
 		}
 		return posts, order
-	}, nil)
+	}, nil, record)
 	cfg := testConfig(t.TempDir())
 	db := testDB(t, cfg)
 	defer db.Close()
@@ -348,10 +360,18 @@ func TestIncrementalFetchesOnlyNewPosts(t *testing.T) {
 	if _, err := s.FetchAll(context.Background(), Options{SkipThreads: true}); err != nil {
 		t.Fatal(err)
 	}
+	if len(requested) != 2 {
+		t.Fatalf("first run page requests = %v, want page 0 and empty page 1", requested)
+	}
+
+	mu.Lock()
+	requested = nil
+	mu.Unlock()
 	atomic.StoreInt32(&withNewPost, 1)
 	if _, err := s.FetchAll(context.Background(), Options{SkipThreads: true}); err != nil {
 		t.Fatal(err)
 	}
+
 	var n int
 	if err := qdb(t, cfg.SQLitePath).QueryRow("SELECT COUNT(*) FROM messages").Scan(&n); err != nil {
 		t.Fatal(err)
@@ -366,17 +386,48 @@ func TestIncrementalFetchesOnlyNewPosts(t *testing.T) {
 	if cp != 1700000003000 {
 		t.Fatalf("checkpoint = %d, want newest post", cp)
 	}
+
+	mu.Lock()
+	got := append([]string(nil), requested...)
+	mu.Unlock()
+	// A full rescan would also end at page 1, so the request shape is what
+	// proves incremental behaviour: page 0, then exactly one continuation past
+	// the first known page, and no page beyond it.
+	if len(got) != 2 {
+		t.Fatalf("second run page requests = %v, want 2", got)
+	}
+	if got[0] != "0:" {
+		t.Fatalf("second run first request = %q, want page 0 without before", got[0])
+	}
+	if !strings.HasPrefix(got[1], "1:") {
+		t.Fatalf("second run continuation = %q, want before cursor", got[1])
+	}
 }
 
 func TestFullRescanIgnoresCheckpoint(t *testing.T) {
-	var postPages int32
+	var mu sync.Mutex
+	var requested []string
+	record := func(page int, before string) {
+		mu.Lock()
+		requested = append(requested, fmt.Sprintf("%d:%s", page, before))
+		mu.Unlock()
+	}
+	reset := func() {
+		mu.Lock()
+		requested = nil
+		mu.Unlock()
+	}
+	count := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), requested...)
+	}
 	srv := baseMux(t, func(page int, before string) (map[string]any, []any) {
 		if page > 0 {
 			return emptyPage()
 		}
-		atomic.AddInt32(&postPages, 1)
 		return twoPostPage()
-	}, nil)
+	}, nil, record)
 	cfg := testConfig(t.TempDir())
 	db := testDB(t, cfg)
 	defer db.Close()
@@ -385,13 +436,28 @@ func TestFullRescanIgnoresCheckpoint(t *testing.T) {
 	if _, err := s.FetchAll(context.Background(), Options{SkipThreads: true}); err != nil {
 		t.Fatal(err)
 	}
+	if got := count(); len(got) != 2 {
+		t.Fatalf("initial run requests = %v, want 2", got)
+	}
+
+	reset()
+	if _, err := s.FetchAll(context.Background(), Options{SkipThreads: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := count(); len(got) != 1 {
+		t.Fatalf("incremental requests = %v, want a single stale page 0 request", got)
+	}
+
+	reset()
 	if _, err := s.FetchAll(context.Background(), Options{SkipThreads: true, Full: true}); err != nil {
 		t.Fatal(err)
 	}
-	// Incremental run stops at the first empty page; the full run must request
-	// the same data again instead of short-circuiting on the checkpoint.
-	if got := atomic.LoadInt32(&postPages); got != 2 {
-		t.Fatalf("post page requests = %d, want 2", got)
+	got := count()
+	if len(got) != 2 {
+		t.Fatalf("full run requests = %v, want 2 pages despite the checkpoint", got)
+	}
+	if !strings.HasPrefix(got[1], "1:") {
+		t.Fatalf("full run second request = %q, want before cursor", got[1])
 	}
 	if _, err := os.Stat(filepath.Join(cfg.OutputDir, "channel_general.json")); err != nil {
 		t.Fatal(err)

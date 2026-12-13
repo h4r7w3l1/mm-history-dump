@@ -118,8 +118,8 @@ func (c *Config) apply(pairs []kv) {
 	c.AutoUpdate = get("auto_update")
 	c.APIURL = stripQuotes(get("api_url"))
 	c.APIToken = stripQuotes(get("api_token"))
-	c.MaxPagesPerChannel = positiveInt(get("max_pages_per_channel"), 200)
-	c.MaxPagesPerThread = positiveInt(get("max_pages_per_thread"), 2000)
+	c.MaxPagesPerChannel = positiveInt("max_pages_per_channel", get("max_pages_per_channel"), 200)
+	c.MaxPagesPerThread = positiveInt("max_pages_per_thread", get("max_pages_per_thread"), 2000)
 	if c.DataDir == "" {
 		c.DataDir = "data"
 	}
@@ -139,13 +139,21 @@ func stripQuotes(s string) string {
 	return strings.Trim(s, "'\"")
 }
 
-// positiveInt parses a page guard, falling back to def when the value is
-// missing, malformed or not positive.
-func positiveInt(s string, def int) int {
-	if v, err := strconv.Atoi(strings.TrimSpace(stripQuotes(s))); err == nil && v > 0 {
-		return v
+// positiveInt parses a page guard. A missing key falls back silently; a
+// present but malformed or non-positive value warns on stderr so operators see
+// that their setting was ignored. Zero is not a valid guard ("no limit" is not
+// supported).
+func positiveInt(key, s string, def int) int {
+	s = strings.TrimSpace(stripQuotes(s))
+	if s == "" {
+		return def
 	}
-	return def
+	v, err := strconv.Atoi(s)
+	if err != nil || v <= 0 {
+		fmt.Fprintf(os.Stderr, "config: %s=%q недействителен, используется %d (нужно целое > 0)\n", key, s, def)
+		return def
+	}
+	return v
 }
 
 func (c *Config) save() error {

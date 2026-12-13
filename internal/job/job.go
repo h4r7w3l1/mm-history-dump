@@ -95,9 +95,10 @@ func NewTracker(dir, jobID string) *Tracker {
 	return &Tracker{
 		path: filepath.Join(dir, jobID+".json"),
 		st: Status{
-			JobID: jobID,
-			State: StateRunning,
-			Stage: StageValidateCredentials,
+			JobID:    jobID,
+			State:    StateRunning,
+			Stage:    StageValidateCredentials,
+			Coverage: []Coverage{},
 		},
 	}
 }
@@ -128,6 +129,14 @@ func (t *Tracker) SetCounters(c Counters) error {
 	return t.Flush()
 }
 
+// ApplyCounters mutates the counters without persisting, so callers can batch
+// counter updates and flush at page/channel boundaries.
+func (t *Tracker) ApplyCounters(f func(*Counters)) {
+	t.mu.Lock()
+	f(&t.st.Counters)
+	t.mu.Unlock()
+}
+
 // AddPosts and AddThreads accumulate counters.
 func (t *Tracker) AddPosts(n int) error {
 	t.mu.Lock()
@@ -144,12 +153,21 @@ func (t *Tracker) AddThreads(n int) error {
 	return t.Flush()
 }
 
-// AddCoverage appends one coverage entry.
+// AddCoverage appends one coverage entry and persists.
 func (t *Tracker) AddCoverage(c Coverage) error {
+	if err := t.AppendCoverage(c); err != nil {
+		return err
+	}
+	return t.Flush()
+}
+
+// AppendCoverage appends one coverage entry without persisting, for callers
+// that batch many entries (thread backfill) and flush periodically.
+func (t *Tracker) AppendCoverage(c Coverage) error {
 	t.mu.Lock()
 	t.st.Coverage = append(t.st.Coverage, c)
 	t.mu.Unlock()
-	return t.Flush()
+	return nil
 }
 
 // CoverageHasProblem reports whether any entry failed or hit a page cap.
@@ -164,12 +182,14 @@ func (t *Tracker) CoverageHasProblem() bool {
 	return false
 }
 
-// Snapshot returns a copy of the current status.
+// Snapshot returns a copy of the current status. Coverage is always a non-nil
+// slice so early failures serialize as [] like normal runs.
 func (t *Tracker) Snapshot() Status {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	cp := t.st
-	cp.Coverage = append([]Coverage(nil), t.st.Coverage...)
+	cp.Coverage = make([]Coverage, len(t.st.Coverage))
+	copy(cp.Coverage, t.st.Coverage)
 	return cp
 }
 
@@ -206,15 +226,19 @@ func (t *Tracker) FinishCode(state State, code, msg string) (*Status, error) {
 	return &st, flushErr
 }
 
-// Flush writes the status file atomically (temp file + rename).
+// Flush writes the status file (temp file + rename on the same directory).
+// The mutex is held across marshal/write/rename so concurrent updates cannot
+// share or clobber the temporary file. On Windows os.Rename replaces the
+// destination via MoveFileEx(REPLACE_EXISTING), which is atomic on NTFS for
+// files on one volume.
 func (t *Tracker) Flush() error {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	data, err := json.MarshalIndent(t.st, "", "  ")
-	path := t.path
-	t.mu.Unlock()
 	if err != nil {
 		return err
 	}
+	path := t.path
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}

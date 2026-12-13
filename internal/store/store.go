@@ -443,7 +443,9 @@ func (d *DB) MissingThreadRoots() ([]ThreadRoot, error) {
 func (d *DB) ThreadRootsToSync() ([]ThreadRoot, error) {
 	rows, err := d.inner.Query(
 		`SELECT r.id, r.channel_id, COALESCE(r.channel_name, ''), r.reply_count,
-		        COALESCE(t.reply_count, 0), r.last_reply_at
+		        (SELECT COUNT(*) FROM messages m
+		          WHERE m.root_id = r.id AND m.delete_at = 0) AS actual_replies,
+		        COALESCE(r.last_reply_at, 0)
 		   FROM messages r
 		   LEFT JOIN threads t ON t.post_id = r.id
 		  WHERE (r.root_id = '' OR r.root_id IS NULL)
@@ -452,7 +454,7 @@ func (d *DB) ThreadRootsToSync() ([]ThreadRoot, error) {
 		    AND (
 		         t.id IS NULL
 		      OR COALESCE(t.reply_count, 0) <> r.reply_count
-		      OR COALESCE(t.last_reply_at, 0) < r.last_reply_at
+		      OR COALESCE(t.last_reply_at, 0) < COALESCE(r.last_reply_at, 0)
 		      OR (SELECT COUNT(*) FROM messages m
 		           WHERE m.root_id = r.id AND m.delete_at = 0) < r.reply_count
 		    )
@@ -485,7 +487,8 @@ func (d *DB) MarkThreadSynced(rootID, channelID string, replyCount, lastReplyAt 
 		 VALUES (?, ?, ?, ?, ?, '[]', 0, 0)
 		 ON CONFLICT(id) DO UPDATE SET
 			channel_id=excluded.channel_id, post_id=excluded.post_id,
-			reply_count=excluded.reply_count, last_reply_at=excluded.last_reply_at`,
+			reply_count=excluded.reply_count, last_reply_at=excluded.last_reply_at
+		 WHERE excluded.last_reply_at >= threads.last_reply_at`,
 		rootID, channelID, rootID, replyCount, lastReplyAt)
 	return err
 }

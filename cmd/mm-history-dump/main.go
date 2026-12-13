@@ -34,6 +34,7 @@ func run() int {
 	flag.Parse()
 
 	if !*fetchAll {
+		fmt.Fprintln(os.Stderr, "Ошибка: укажите --fetch-all")
 		flag.Usage()
 		return 2
 	}
@@ -48,16 +49,21 @@ func run() int {
 		return 2
 	}
 
+	tracker := job.NewTracker(cfg.ProgressDir, job.NewID())
+	tracker.Begin()
+
 	db, err := store.Open(cfg.SQLitePath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Ошибка:", err)
+		if _, ferr := tracker.FinishCode(job.StateError, "db_open_failed", err.Error()); ferr == nil {
+			log.Printf("Статус задачи: %s (файл: %s)", job.StateError, tracker.Path())
+		}
 		return 1
 	}
 	defer db.Close()
 
 	log.Printf("База данных: %s", cfg.SQLitePath)
 
-	tracker := job.NewTracker(cfg.ProgressDir, job.NewID())
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

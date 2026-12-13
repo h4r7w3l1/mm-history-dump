@@ -27,6 +27,10 @@ type Syncer struct {
 	db      *store.DB
 	client  *mm.Client
 	tracker *job.Tracker
+
+	// coverageDirty counts coverage entries appended since the last flush so
+	// large thread batches do not rewrite the status file per entry.
+	coverageDirty int
 }
 
 // Options controls one FetchAll run.
@@ -60,26 +64,58 @@ func (s *Syncer) stage(st job.Stage) {
 		if err := s.tracker.SetStage(st); err != nil {
 			log.Printf("Не удалось записать статус задачи: %v", err)
 		}
+		s.coverageDirty = 0
 	}
 }
 
+// flushStatus persists the status snapshot. Callers batch counter and coverage
+// updates and flush at page, channel and batch boundaries.
+func (s *Syncer) flushStatus() {
+	if s.tracker == nil {
+		return
+	}
+	if err := s.tracker.Flush(); err != nil {
+		log.Printf("Не удалось записать статус задачи: %v", err)
+	}
+	s.coverageDirty = 0
+}
+
+// addCoverage appends one entry, persisting every coverageFlushEvery entries.
 func (s *Syncer) addCoverage(c job.Coverage) {
-	if s.tracker != nil {
-		if err := s.tracker.AddCoverage(c); err != nil {
-			log.Printf("Не удалось записать статус задачи: %v", err)
-		}
+	if s.tracker == nil {
+		return
+	}
+	if err := s.tracker.AppendCoverage(c); err != nil {
+		log.Printf("Не удалось записать статус задачи: %v", err)
+		return
+	}
+	s.coverageDirty++
+	if s.coverageDirty >= coverageFlushEvery {
+		s.flushStatus()
 	}
 }
+
+const coverageFlushEvery = 20
 
 func (s *Syncer) bumpCounters(f func(*job.Counters)) {
 	if s.tracker == nil {
 		return
 	}
-	c := s.tracker.Snapshot().Counters
-	f(&c)
-	if err := s.tracker.SetCounters(c); err != nil {
-		log.Printf("Не удалось записать статус задачи: %v", err)
+	s.tracker.ApplyCounters(f)
+}
+
+// teamHasProblem reports whether coverage already records a problem for teamID.
+func (s *Syncer) teamHasProblem(teamID string) bool {
+	if s.tracker == nil {
+		return false
 	}
+	for _, c := range s.tracker.Snapshot().Coverage {
+		if c.Scope == "team" && c.ID == teamID &&
+			(c.Status == job.CoverageError || c.Status == job.CoveragePageCap) {
+			return true
+		}
+	}
+	return false
 }
 
 // maxChannelPages and maxThreadPages apply the config guard with defaults so
@@ -193,12 +229,13 @@ func (s *Syncer) GetMe(ctx context.Context) (string, error) {
 	return me.ID, nil
 }
 
-// GetUsers loads all members of teamID, upserting page by page and rewriting
-// data/users.json. An empty teamID lists users across teams.
+// GetUsers loads all members of teamID, upserting page by page. An empty
+// teamID lists users across teams. The merged map is exported by the caller
+// once per run (saveUsersJSON) so multi-team runs do not overwrite the file
+// per team.
 func (s *Syncer) GetUsers(ctx context.Context, teamID string) (map[string]mm.UserInfo, error) {
 	log.Printf("Получение информации о пользователях команды %s через API...", teamID)
 	users := map[string]mm.UserInfo{}
-	var order []string
 	page := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -223,9 +260,6 @@ func (s *Syncer) GetUsers(ctx context.Context, teamID string) (map[string]mm.Use
 		}
 		rows := make([]store.User, 0, len(batch))
 		for _, u := range batch {
-			if _, seen := users[u.ID]; !seen {
-				order = append(order, u.ID)
-			}
 			users[u.ID] = u
 			rows = append(rows, store.User{
 				ID: u.ID, CreateAt: u.CreateAt, UpdateAt: u.UpdateAt,
@@ -245,22 +279,33 @@ func (s *Syncer) GetUsers(ctx context.Context, teamID string) (map[string]mm.Use
 		}
 		page++
 	}
-	if len(users) > 0 {
-		raws := make([]json.RawMessage, 0, len(users))
-		for _, id := range order {
-			raw, err := json.Marshal(users[id])
-			if err != nil {
-				return nil, err
-			}
-			raws = append(raws, raw)
-		}
-		path := filepath.Join(s.cfg.DataDir, "users.json")
-		if err := export.SaveRawJSON(raws, path); err != nil {
-			return nil, err
-		}
-		log.Printf("Информация о %d пользователях сохранена в %s", len(users), path)
-	}
 	return users, nil
+}
+
+// saveUsersJSON writes the merged users map to data/users.json once per run.
+func (s *Syncer) saveUsersJSON(users map[string]mm.UserInfo) error {
+	if len(users) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(users))
+	for id := range users {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	raws := make([]json.RawMessage, 0, len(ids))
+	for _, id := range ids {
+		raw, err := json.Marshal(users[id])
+		if err != nil {
+			return err
+		}
+		raws = append(raws, raw)
+	}
+	path := filepath.Join(s.cfg.DataDir, "users.json")
+	if err := export.SaveRawJSON(raws, path); err != nil {
+		return err
+	}
+	log.Printf("Информация о %d пользователях сохранена в %s", len(users), path)
+	return nil
 }
 
 func timezoneText(raw json.RawMessage) string {
@@ -602,6 +647,11 @@ func (s *Syncer) SyncMissingThreads(ctx context.Context, users map[string]mm.Use
 		if deleted {
 			if err := s.db.MarkPostDeleted(root.RootID, time.Now().UnixMilli()); err != nil {
 				log.Printf("Ошибка пометки удалённого треда %s: %v", root.RootID, err)
+				s.addCoverage(job.Coverage{
+					Scope: "thread", ID: root.RootID, Status: job.CoverageError,
+					ErrorCode: "internal", Error: err.Error(),
+				})
+				continue
 			}
 			s.addCoverage(job.Coverage{
 				Scope: "thread", ID: root.RootID, Status: job.CoverageDeleted,
@@ -621,13 +671,19 @@ func (s *Syncer) SyncMissingThreads(ctx context.Context, users map[string]mm.Use
 			})
 		} else if err := s.db.MarkThreadSynced(root.RootID, root.ChannelID, root.Expected, root.LastReplyAt); err != nil {
 			return syncedThreads, syncedPosts, err
+		} else {
+			s.addCoverage(job.Coverage{
+				Scope: "thread", ID: root.RootID, Status: job.CoverageOK, Posts: len(recs),
+			})
 		}
 		syncedThreads++
 		s.bumpCounters(func(c *job.Counters) { c.Threads++ })
 		if (i+1)%10 == 0 || i+1 == total {
 			log.Printf("Синхронизировано тредов: %d/%d", i+1, total)
+			s.flushStatus()
 		}
 	}
+	s.flushStatus()
 	log.Printf("Синхронизация тредов завершена! Загружено %d записей ответов.", syncedPosts)
 	return syncedThreads, syncedPosts, nil
 }
@@ -704,9 +760,11 @@ func latestByFreshness(recs []export.Record) export.Record {
 }
 
 // PersistChannel dedupes records, writes data/posts + output JSON/TSV,
-// upserts to SQLite, advances the checkpoint and removes progress files.
-// It mirrors _persist_channel (output prefix is hardcoded to 'channel').
-func (s *Syncer) PersistChannel(channelID, channelName string, records []export.Record) error {
+// upserts to SQLite, conditionally advances the checkpoint and removes progress
+// files. A page-capped channel is persisted with advanceCheckpoint=false so its
+// rows are kept but the next run refetches it from the newest post and can
+// finish the scan. It mirrors _persist_channel (output prefix 'channel').
+func (s *Syncer) PersistChannel(channelID, channelName string, records []export.Record, advanceCheckpoint bool) error {
 	if len(records) == 0 {
 		name := channelName
 		if name == "" {
@@ -738,8 +796,10 @@ func (s *Syncer) PersistChannel(channelID, channelName string, records []export.
 		return err
 	}
 	latest := latestByFreshness(records)
-	if err := s.db.UpdateCheckpoint(channelID, latest.Freshness(), latest.ID); err != nil {
-		return err
+	if advanceCheckpoint {
+		if err := s.db.UpdateCheckpoint(channelID, latest.Freshness(), latest.ID); err != nil {
+			return err
+		}
 	}
 
 	for _, pattern := range []string{
@@ -816,6 +876,9 @@ func (s *Syncer) FetchAll(ctx context.Context, opt Options) (*job.Status, error)
 	}
 	s.bumpCounters(func(c *job.Counters) { c.Users = len(users) })
 	log.Printf("Загружено %d пользователей", len(users))
+	if err := s.saveUsersJSON(users); err != nil {
+		return s.finish(err)
+	}
 
 	s.stage(job.StageFetchChannels)
 	channels, err := s.FetchChannels(ctx)
@@ -845,6 +908,18 @@ func (s *Syncer) FetchAll(ctx context.Context, opt Options) (*job.Status, error)
 		}
 	}
 
+	// Every processed team gets a success entry unless coverage already records
+	// a problem for it (users or followed-thread list failure/page cap).
+	for _, team := range teams {
+		if s.teamHasProblem(team.ID) {
+			continue
+		}
+		s.addCoverage(job.Coverage{
+			Scope: "team", ID: team.ID, Name: team.DisplayName, Status: job.CoverageOK,
+		})
+	}
+	s.flushStatus()
+
 	s.stage(job.StageFetchMessages)
 	for i, ch := range channels {
 		if err := ctx.Err(); err != nil {
@@ -866,15 +941,13 @@ func (s *Syncer) FetchAll(ctx context.Context, opt Options) (*job.Status, error)
 		if postName == "" {
 			postName = ch.ID
 		}
+		var memberErr error
 		if _, err := s.FetchChannelMembers(ctx, ch.ID); err != nil {
 			if mm.IsAuth(err) || mm.IsCancelled(err) {
 				return s.finish(err)
 			}
+			memberErr = err
 			log.Printf("Канал %s: участники не загружены: %s", ch.ID, mm.ErrorPrefix(err))
-			s.addCoverage(job.Coverage{
-				Scope: "channel", ID: ch.ID, Name: name,
-				Status: job.CoverageError, ErrorCode: mm.CodeOf(err), Error: err.Error(),
-			})
 		}
 		records, capHit, err := s.FetchChannelPosts(ctx, ch.ID, postName, users, opt.Full)
 		if err != nil {
@@ -888,27 +961,36 @@ func (s *Syncer) FetchAll(ctx context.Context, opt Options) (*job.Status, error)
 			})
 			continue
 		}
-		if capHit {
+		n := len(records)
+		if n > 0 {
+			if err := s.PersistChannel(ch.ID, postName, records, !capHit); err != nil {
+				return s.finish(err)
+			}
+			s.bumpCounters(func(c *job.Counters) { c.Posts += n })
+		}
+		switch {
+		case capHit:
+			msg := fmt.Sprintf("достигнут лимит страниц канала (%d)", s.maxChannelPages())
+			if memberErr != nil {
+				msg += "; участники: " + memberErr.Error()
+			}
 			s.addCoverage(job.Coverage{
 				Scope: "channel", ID: ch.ID, Name: name,
-				Status: job.CoveragePageCap, Posts: len(records),
-				Error: fmt.Sprintf("достигнут лимит страниц канала (%d)", s.maxChannelPages()),
+				Status: job.CoveragePageCap, Posts: n, Error: msg,
 			})
-		}
-		if len(records) == 0 {
-			continue
-		}
-		if err := s.PersistChannel(ch.ID, postName, records); err != nil {
-			return s.finish(err)
-		}
-		n := len(records)
-		s.bumpCounters(func(c *job.Counters) { c.Posts += n })
-		if !capHit {
+		case memberErr != nil:
+			s.addCoverage(job.Coverage{
+				Scope: "channel", ID: ch.ID, Name: name,
+				Status: job.CoverageError, ErrorCode: mm.CodeOf(memberErr),
+				Error: memberErr.Error(), Posts: n,
+			})
+		default:
 			s.addCoverage(job.Coverage{
 				Scope: "channel", ID: ch.ID, Name: name,
 				Status: job.CoverageOK, Posts: n,
 			})
 		}
+		s.flushStatus()
 	}
 
 	if !opt.SkipThreads {

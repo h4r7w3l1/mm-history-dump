@@ -9,7 +9,7 @@
 6. `internal/sync/sync.go` — rewrite pipeline: stages, coverage, ctx everywhere,
    all teams, caps, incremental threads.
 7. `cmd/mm-history-dump/main.go` — signal context, final status output.
-8. Tests: `internal/mm/client_test.go`, `internal/sync/reliability_test.go`;
+8. Tests: `internal/mm/client_test.go`, `internal/sync/status_test.go`;
    update existing sync tests for the new signatures.
 9. README: phase A behaviour, status file, config keys.
 10. `gofmt`, `go vet ./...`, `go test ./...`.

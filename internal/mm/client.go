@@ -94,7 +94,8 @@ func cookieValue(header, name string) string {
 // Get performs a GET request, returning the body and HTTP status.
 //
 // 429 and 5xx responses are retried with exponential backoff, honouring
-// Retry-After; 401, 403 and 404 are returned immediately as typed errors.
+// Retry-After; 401, 403, 404 and other 4xx responses are returned immediately
+// as typed errors (auth_failed, forbidden, not_found, bad_request).
 // Cancelling ctx aborts the request, the backoff sleep and any retry.
 func (c *Client) Get(ctx context.Context, path string, params map[string]string) ([]byte, int, error) {
 	u, err := url.Parse(c.base + path)
@@ -113,7 +114,7 @@ func (c *Client) Get(ctx context.Context, path string, params map[string]string)
 
 	var lastErr error
 	for attempt := 1; attempt <= c.opts.MaxAttempts; attempt++ {
-		body, status, retryAfter, err := c.do(ctx, path, u.String())
+		body, status, retryAfter, retryAfterSet, err := c.do(ctx, path, u.String())
 		if err != nil {
 			lastErr = err
 			if IsCancelled(err) {
@@ -136,7 +137,7 @@ func (c *Client) Get(ctx context.Context, path string, params map[string]string)
 			return body, status, lastErr
 		}
 		wait := retryAfter
-		if wait <= 0 {
+		if !retryAfterSet || wait < 0 {
 			wait = c.backoff(attempt)
 		}
 		if wait > c.opts.MaxDelay {
@@ -151,13 +152,14 @@ func (c *Client) Get(ctx context.Context, path string, params map[string]string)
 
 // do performs one HTTP round trip and classifies transport failures. Each
 // attempt gets its own request deadline so a hung connection cannot pin the
-// whole run.
-func (c *Client) do(ctx context.Context, path, rawURL string) ([]byte, int, time.Duration, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+// whole run; the caller's context is kept separate so its cancellation is not
+// confused with the per-attempt deadline.
+func (c *Client) do(ctx context.Context, path, rawURL string) ([]byte, int, time.Duration, bool, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, 0, 0, &Error{Kind: KindConfig, Op: path, Err: err}
+		return nil, 0, 0, false, &Error{Kind: KindConfig, Op: path, Err: err}
 	}
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Language", "ru")
@@ -182,22 +184,26 @@ func (c *Client) do(ctx context.Context, path, rawURL string) ([]byte, int, time
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, 0, 0, &Error{Kind: KindCancelled, Op: path, Err: ctx.Err()}
+			return nil, 0, 0, false, &Error{Kind: KindCancelled, Op: path, Err: ctx.Err()}
 		}
-		if isTimeout(err) {
-			return nil, 0, 0, &Error{Kind: KindTimeout, Op: path, Err: err}
+		if reqCtx.Err() != nil || isTimeout(err) {
+			return nil, 0, 0, false, &Error{Kind: KindTimeout, Op: path, Err: err}
 		}
-		return nil, 0, 0, &Error{Kind: KindTransport, Op: path, Err: err}
+		return nil, 0, 0, false, &Error{Kind: KindTransport, Op: path, Err: err}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, resp.StatusCode, 0, &Error{Kind: KindCancelled, Op: path, Err: ctx.Err()}
+			return nil, resp.StatusCode, 0, false, &Error{Kind: KindCancelled, Op: path, Err: ctx.Err()}
 		}
-		return nil, resp.StatusCode, 0, &Error{Kind: KindTransport, Op: path, Err: err}
+		if reqCtx.Err() != nil || isTimeout(err) {
+			return nil, resp.StatusCode, 0, false, &Error{Kind: KindTimeout, Op: path, Err: err}
+		}
+		return nil, resp.StatusCode, 0, false, &Error{Kind: KindTransport, Op: path, Err: err}
 	}
-	return body, resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), nil
+	retryAfter, retryAfterSet := parseRetryAfter(resp.Header.Get("Retry-After"))
+	return body, resp.StatusCode, retryAfter, retryAfterSet, nil
 }
 
 type timeoutError interface{ Timeout() bool }
@@ -220,24 +226,26 @@ func (c *Client) backoff(attempt int) time.Duration {
 	return d
 }
 
-// parseRetryAfter accepts both the seconds form and the HTTP-date form.
-func parseRetryAfter(v string) time.Duration {
+// parseRetryAfter accepts both the seconds form and the HTTP-date form. The
+// boolean reports whether the header was present and valid, so an explicit
+// "Retry-After: 0" means "retry immediately" rather than "use backoff".
+func parseRetryAfter(v string) (time.Duration, bool) {
 	v = strings.TrimSpace(v)
 	if v == "" {
-		return 0
+		return 0, false
 	}
 	if secs, err := strconv.Atoi(v); err == nil {
 		if secs < 0 {
-			return 0
+			return 0, false
 		}
-		return time.Duration(secs) * time.Second
+		return time.Duration(secs) * time.Second, true
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		if d := time.Until(t); d > 0 {
-			return d
+			return d, true
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // sleepCtx sleeps for d unless ctx is cancelled first.

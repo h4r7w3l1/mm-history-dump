@@ -20,8 +20,10 @@ schema, UPSERT freshness rules and the JSON/TSV export format are unchanged.
    with `error` and `error_code=auth_failed|forbidden`.
 3. **Page caps** — hard-coded 200/2000 removed. `max_pages_per_channel` (default
    200) and `max_pages_per_thread` (default 2000, also bounds the followed-thread
-   list) are config guards. Reaching a guard marks coverage `page_cap_reached`,
-   keeps what was fetched and makes the job `partial_success`.
+   list) are config guards; a present but malformed or non-positive value warns on
+   stderr and falls back to the default. Reaching a guard marks coverage
+   `page_cap_reached`, persists the rows fetched so far and makes the job
+   `partial_success`; a capped channel does not advance its checkpoint (Decision 8).
 4. **Edits and deletions** — soft delete: posts with `delete_at > 0` are stored as
    rows. Edits arrive via `update_at`/`edit_at`. UPSERT freshness decides. No hard
    delete, no schema change.
@@ -34,7 +36,10 @@ schema, UPSERT freshness rules and the JSON/TSV export format are unchanged.
    thread endpoint means the root is gone: mark the post deleted and record
    coverage `deleted`.
 6. **Status** — `output/progress/<job_id>.json`, rewritten atomically (temp file +
-   rename) at every stage. Schema:
+   rename) at every stage. A status file is produced once `config.ini` loads and
+   validates; argument or config validation failures print to stderr and exit 2
+   without a status file (no progress directory is known). A database-open failure
+   writes `state=error`, `error_code=db_open_failed`. Schema:
    `{job_id, state, stage, counters{teams,users,channels,posts,threads},
    coverage[{scope,id,name,status,error_code,error,posts,threads}],
    last_error, error_code, started_at, finished_at}`.
@@ -47,13 +52,15 @@ schema, UPSERT freshness rules and the JSON/TSV export format are unchanged.
    (500ms..15s), honour `Retry-After` (capped at max delay). 401/403/404 are not
    retried. Each attempt carries a 30s `context.WithTimeout` in addition to
    `http.Client.Timeout`, and the whole run cancels through `context`.
-8. **Checkpoints** — written only after a channel is fetched completely (existing
-   behaviour); a partial channel is not persisted and its checkpoint stays put, so
-   the next run refetches that channel. Progress JSON/TSV files remain
-   observability artefacts, not resume input. Incremental runs stop at the first
-   page with no fresh posts, which guarantees no `create_at` gaps but cannot see
-   edits to posts older than that page; `--full` ignores checkpoints, scans every
-   page and is the authoritative way to pick up such edits.
+8. **Checkpoints** — advanced only after a channel is scanned completely (existing
+   behaviour). A page-capped channel is still persisted (rows and exports are
+   written and deduplicated by UPSERT) but its checkpoint stays put, so the next
+   run refetches that channel from the newest post and can finish the scan.
+   Progress JSON/TSV files remain observability artefacts, not resume input.
+   Incremental runs stop at the first page with no fresh posts, which guarantees
+   no `create_at` gaps but cannot see edits to posts older than that page;
+   `--full` ignores checkpoints, scans every page and is the authoritative way to
+   pick up such edits.
 9. **Concurrency** — sequential, one request at a time (page caps, cancellation and
    status writes stay trivially consistent).
 10. **Cancellation** — `signal.NotifyContext` for SIGINT/SIGTERM; checked at page
@@ -65,7 +72,7 @@ schema, UPSERT freshness rules and the JSON/TSV export format are unchanged.
 ## Pieces
 
 - `internal/mm/errors.go` — typed `*mm.Error{Kind, Op, StatusCode}` with
-  `KindAuth|Forbidden|NotFound|RateLimit|Server|Timeout|Transport|Decode|Cancelled|Config`,
+  `KindAuth|Forbidden|NotFound|RateLimit|Server|BadRequest|Timeout|Transport|Decode|Cancelled|Config`,
   helpers `KindOf`, `CodeOf`, `IsNotFound`, `IsAuth`, `IsCancelled`, `DecodeErr`.
 - `internal/mm/client.go` — `Get(ctx, path, params)`; retries, backoff,
   `Retry-After`, context-aware sleep, per-attempt deadline, typed errors.

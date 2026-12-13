@@ -12,16 +12,17 @@ type Kind string
 
 // Error kinds. The string values are stable: they end up in job status files.
 const (
-	KindAuth      Kind = "auth_failed"
-	KindForbidden Kind = "forbidden"
-	KindNotFound  Kind = "not_found"
-	KindRateLimit Kind = "rate_limited"
-	KindServer    Kind = "server_error"
-	KindTimeout   Kind = "timeout"
-	KindTransport Kind = "transport"
-	KindDecode    Kind = "decode"
-	KindCancelled Kind = "cancelled"
-	KindConfig    Kind = "config"
+	KindAuth       Kind = "auth_failed"
+	KindForbidden  Kind = "forbidden"
+	KindNotFound   Kind = "not_found"
+	KindRateLimit  Kind = "rate_limited"
+	KindServer     Kind = "server_error"
+	KindBadRequest Kind = "bad_request"
+	KindTimeout    Kind = "timeout"
+	KindTransport  Kind = "transport"
+	KindDecode     Kind = "decode"
+	KindCancelled  Kind = "cancelled"
+	KindConfig     Kind = "config"
 )
 
 // Error is a typed API failure. Err keeps the underlying cause for errors.Is.
@@ -82,12 +83,14 @@ func IsAuth(err error) bool {
 	return false
 }
 
-// IsCancelled reports context cancellation, including wrapped API errors.
+// IsCancelled reports context cancellation, including wrapped API errors. A
+// typed *Error is judged by its kind, so a per-attempt timeout stays
+// KindTimeout instead of masquerading as a job cancellation.
 func IsCancelled(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return true
+	if k := KindOf(err); k != "" {
+		return k == KindCancelled
 	}
-	return KindOf(err) == KindCancelled
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // classifyStatus maps an HTTP status to an error kind.
@@ -104,7 +107,7 @@ func classifyStatus(code int) Kind {
 	case code >= 500:
 		return KindServer
 	case code >= 400:
-		return KindTransport
+		return KindBadRequest
 	}
 	return ""
 }

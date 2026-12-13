@@ -2,7 +2,6 @@ package mm
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -38,8 +37,8 @@ func TestGetRetries5xxThenSucceeds(t *testing.T) {
 	if status != 200 || string(body) != `{"ok":true}` {
 		t.Fatalf("status=%d body=%s", status, body)
 	}
-	if calls != 3 {
-		t.Fatalf("calls = %d, want 3", calls)
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Fatalf("calls = %d, want 3", got)
 	}
 }
 
@@ -47,7 +46,7 @@ func TestGetHonoursRetryAfter(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if atomic.AddInt32(&calls, 1) == 1 {
-			w.Header().Set("Retry-After", "0")
+			w.Header().Set("Retry-After", "1")
 			http.Error(w, "slow down", http.StatusTooManyRequests)
 			return
 		}
@@ -55,12 +54,22 @@ func TestGetHonoursRetryAfter(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClientWithOptions(srv.URL, "", fastOptions())
+	c := NewClientWithOptions(srv.URL, "", ClientOptions{
+		Timeout: 2 * time.Second, MaxAttempts: 2,
+		BaseDelay: time.Millisecond, MaxDelay: 5 * time.Second,
+	})
+	start := time.Now()
 	if _, _, err := c.Get(context.Background(), "x", nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if calls != 2 {
-		t.Fatalf("calls = %d, want 2", calls)
+	elapsed := time.Since(start)
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("calls = %d, want 2", got)
+	}
+	// The server asked for a full second; exponential backoff starts at 1ms, so
+	// the elapsed time proves Retry-After was honoured.
+	if elapsed < 900*time.Millisecond {
+		t.Fatalf("retried after %v, want >= 1s from Retry-After", elapsed)
 	}
 }
 
@@ -77,14 +86,37 @@ func TestGetDoesNotRetryAuthOrNotFound(t *testing.T) {
 		if err == nil {
 			t.Fatalf("code %d: expected error", code)
 		}
-		if calls != 1 {
-			t.Fatalf("code %d: calls = %d, want 1", code, calls)
+		if got := atomic.LoadInt32(&calls); got != 1 {
+			t.Fatalf("code %d: calls = %d, want 1", code, got)
 		}
-		if code == http.StatusUnauthorized && !IsAuth(err) {
-			t.Fatalf("401 must be an auth error, got %v", err)
+		switch code {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			if !IsAuth(err) {
+				t.Fatalf("%d must be an auth error, got %v", code, err)
+			}
+		case http.StatusNotFound:
+			if !IsNotFound(err) {
+				t.Fatalf("404 must be not_found, got %v", err)
+			}
 		}
-		if code == http.StatusNotFound && !IsNotFound(err) {
-			t.Fatalf("404 must be not_found, got %v", err)
+	}
+}
+
+func TestGetDoesNotRetryOtherClientErrors(t *testing.T) {
+	for _, code := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		var calls int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&calls, 1)
+			http.Error(w, "bad", code)
+		}))
+		c := NewClientWithOptions(srv.URL, "", fastOptions())
+		_, _, err := c.Get(context.Background(), "x", nil)
+		srv.Close()
+		if KindOf(err) != KindBadRequest {
+			t.Fatalf("code %d: want bad_request, got %v", code, err)
+		}
+		if got := atomic.LoadInt32(&calls); got != 1 {
+			t.Fatalf("code %d: calls = %d, want 1 (must not retry)", code, got)
 		}
 	}
 }
@@ -132,8 +164,11 @@ func TestGetRespectsRequestTimeout(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
-	if KindOf(err) != KindTimeout && !errors.Is(err, context.DeadlineExceeded) {
+	if KindOf(err) != KindTimeout {
 		t.Fatalf("want timeout kind, got %v", err)
+	}
+	if IsCancelled(err) {
+		t.Fatalf("per-attempt deadline must not be reported as cancellation: %v", err)
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("timeout not enforced quickly: %v", time.Since(start))
