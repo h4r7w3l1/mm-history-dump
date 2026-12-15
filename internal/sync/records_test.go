@@ -120,7 +120,7 @@ func TestPersistChannelLayout(t *testing.T) {
 	if err := os.WriteFile(stale, []byte("[]"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PersistChannel("chan_1", "General Chat", recs); err != nil {
+	if err := s.PersistChannel("chan_1", "General Chat", recs, true); err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range []string{

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -24,6 +25,11 @@ type Config struct {
 	AutoUpdate   string
 	APIURL       string
 	APIToken     string
+
+	// Page guards. A guard is a safety net, not a silent truncation: hitting
+	// one marks the run partial and records page_cap_reached in coverage.
+	MaxPagesPerChannel int
+	MaxPagesPerThread  int
 
 	path string
 	// extra preserves unknown keys (and their order) for round-tripping.
@@ -52,6 +58,8 @@ func defaults(dataDir, outputDir string) []kv {
 		{"auto_update", "false"},
 		{"api_url", ""},
 		{"api_token", ""},
+		{"max_pages_per_channel", "200"},
+		{"max_pages_per_thread", "2000"},
 	}
 }
 
@@ -110,6 +118,8 @@ func (c *Config) apply(pairs []kv) {
 	c.AutoUpdate = get("auto_update")
 	c.APIURL = stripQuotes(get("api_url"))
 	c.APIToken = stripQuotes(get("api_token"))
+	c.MaxPagesPerChannel = positiveInt("max_pages_per_channel", get("max_pages_per_channel"), 200)
+	c.MaxPagesPerThread = positiveInt("max_pages_per_thread", get("max_pages_per_thread"), 2000)
 	if c.DataDir == "" {
 		c.DataDir = "data"
 	}
@@ -127,6 +137,23 @@ func (c *Config) apply(pairs []kv) {
 
 func stripQuotes(s string) string {
 	return strings.Trim(s, "'\"")
+}
+
+// positiveInt parses a page guard. A missing key falls back silently; a
+// present but malformed or non-positive value warns on stderr so operators see
+// that their setting was ignored. Zero is not a valid guard ("no limit" is not
+// supported).
+func positiveInt(key, s string, def int) int {
+	s = strings.TrimSpace(stripQuotes(s))
+	if s == "" {
+		return def
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil || v <= 0 {
+		fmt.Fprintf(os.Stderr, "config: %s=%q недействителен, используется %d (нужно целое > 0)\n", key, s, def)
+		return def
+	}
+	return v
 }
 
 func (c *Config) save() error {
