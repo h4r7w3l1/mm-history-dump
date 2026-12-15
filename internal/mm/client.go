@@ -68,6 +68,17 @@ func NewClientWithOptions(apiURL, apiToken string, opts ClientOptions) *Client {
 	}
 }
 
+// NewClientWithHTTP keeps the retry policy but lets a service enforce its own
+// egress policy. Callers must supply a non-nil, fully configured client.
+func NewClientWithHTTP(apiURL, apiToken string, h *http.Client) *Client {
+	if h == nil {
+		panic("mm: nil HTTP client")
+	}
+	c := NewClient(apiURL, apiToken)
+	c.http = h
+	return c
+}
+
 func buildCookieHeader(token string) string {
 	var parts []string
 	for _, c := range strings.Split(token, ";") {

@@ -31,6 +31,7 @@ type Syncer struct {
 	// coverageDirty counts coverage entries appended since the last flush so
 	// large thread batches do not rewrite the status file per entry.
 	coverageDirty int
+	sqliteOnly    bool
 }
 
 // Options controls one FetchAll run.
@@ -51,6 +52,13 @@ func New(cfg *config.Config, db *store.DB) *Syncer {
 // it to shorten retry delays).
 func NewWithClient(cfg *config.Config, db *store.DB, client *mm.Client) *Syncer {
 	return &Syncer{cfg: cfg, db: db, client: client}
+}
+
+// SQLiteOnly disables the legacy CLI file exports. The worker writes its
+// private candidate replica without duplicating message bodies into /tmp.
+func (s *Syncer) SQLiteOnly() *Syncer {
+	s.sqliteOnly = true
+	return s
 }
 
 // WithTracker attaches a job status tracker; nil disables status reporting.
@@ -205,6 +213,9 @@ func (s *Syncer) fetchTeams(ctx context.Context, saveToDB bool) ([]mm.TeamInfo, 
 		if err := s.db.UpsertTeams(batch); err != nil {
 			return nil, err
 		}
+		if s.sqliteOnly {
+			return teams, nil
+		}
 		path := filepath.Join(s.cfg.DataDir, "teams.json")
 		if err := export.SaveRawJSON(raws, path); err != nil {
 			return nil, err
@@ -284,7 +295,7 @@ func (s *Syncer) GetUsers(ctx context.Context, teamID string) (map[string]mm.Use
 
 // saveUsersJSON writes the merged users map to data/users.json once per run.
 func (s *Syncer) saveUsersJSON(users map[string]mm.UserInfo) error {
-	if len(users) == 0 {
+	if s.sqliteOnly || len(users) == 0 {
 		return nil
 	}
 	ids := make([]string, 0, len(users))
@@ -336,7 +347,7 @@ func (s *Syncer) FetchChannels(ctx context.Context) ([]mm.ChannelInfo, error) {
 		channels = append(channels, ch)
 	}
 	log.Printf("Получено %d каналов через API", len(channels))
-	if len(channels) > 0 {
+	if !s.sqliteOnly && len(channels) > 0 {
 		path := filepath.Join(s.cfg.DataDir, "channels.json")
 		if err := export.SaveRawJSON(raws, path); err != nil {
 			return nil, err
@@ -692,7 +703,7 @@ func (s *Syncer) SyncMissingThreads(ctx context.Context, users map[string]mm.Use
 // mirroring save_progress (statuses: progress, error, final). These files are
 // observability artefacts: resume re-reads the channel instead of merging them.
 func (s *Syncer) SaveProgress(channelID, channelName string, records []export.Record, page int, status string) error {
-	if len(records) == 0 {
+	if s.sqliteOnly || len(records) == 0 {
 		return nil
 	}
 	base := fmt.Sprintf("%s_%s_page_%d", channelID, status, page)
@@ -775,21 +786,24 @@ func (s *Syncer) PersistChannel(channelID, channelName string, records []export.
 	}
 	records = export.Deduplicate(records)
 
-	var baseName string
-	if channelName != "" {
-		baseName = "channel_" + Slugify(channelName, "channel-"+channelID)
-	} else {
-		baseName = "channel_" + channelID
-	}
+	if !s.sqliteOnly {
+		var baseName string
+		if channelName != "" {
+			baseName = "channel_" + Slugify(channelName, "channel-"+channelID)
+		} else {
+			baseName = "channel_" + channelID
+		}
 
-	if _, err := export.SaveJSON(records, filepath.Join(s.cfg.DataDir, "posts"), channelID+".json"); err != nil {
-		return err
-	}
-	if _, err := export.SaveJSON(records, s.cfg.OutputDir, baseName+".json"); err != nil {
-		return err
-	}
-	if _, err := export.SaveTSV(records, s.cfg.OutputDir, baseName+".tsv"); err != nil {
-		return err
+		if _, err := export.SaveJSON(records, filepath.Join(s.cfg.DataDir, "posts"), channelID+".json"); err != nil {
+			return err
+		}
+		if _, err := export.SaveJSON(records, s.cfg.OutputDir, baseName+".json"); err != nil {
+			return err
+		}
+		if _, err := export.SaveTSV(records, s.cfg.OutputDir, baseName+".tsv"); err != nil {
+			return err
+		}
+
 	}
 
 	if err := s.db.UpsertMessages(recordsToMessages(records)); err != nil {
@@ -802,6 +816,9 @@ func (s *Syncer) PersistChannel(channelID, channelName string, records []export.
 		}
 	}
 
+	if s.sqliteOnly {
+		return nil
+	}
 	for _, pattern := range []string{
 		filepath.Join(s.cfg.ProgressDir, channelID+"_*.json"),
 		filepath.Join(s.cfg.ProgressDir, channelID+"_*.tsv"),
