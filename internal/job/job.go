@@ -103,6 +103,14 @@ func NewTracker(dir, jobID string) *Tracker {
 	}
 }
 
+// NewMemoryTracker keeps detailed coverage and errors in memory. A worker
+// projects a separate, bounded and sanitized status for its API and disk.
+func NewMemoryTracker(jobID string) *Tracker {
+	t := NewTracker("", jobID)
+	t.path = ""
+	return t
+}
+
 // Path is the status file location.
 func (t *Tracker) Path() string { return t.path }
 
@@ -232,6 +240,9 @@ func (t *Tracker) FinishCode(state State, code, msg string) (*Status, error) {
 // destination via MoveFileEx(REPLACE_EXISTING), which is atomic on NTFS for
 // files on one volume.
 func (t *Tracker) Flush() error {
+	if t.path == "" {
+		return nil
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	data, err := json.MarshalIndent(t.st, "", "  ")

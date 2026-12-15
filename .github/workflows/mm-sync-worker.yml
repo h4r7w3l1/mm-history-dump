@@ -1,0 +1,121 @@
+name: mm-sync-worker image
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [feat/mm-sync-worker-ghcr]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mm-sync-worker-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/h4r7w3l1/mm-sync-worker
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+      - name: Go tests and CLI build
+        run: |
+          go vet ./...
+          go test -race -shuffle=on ./...
+          go build -trimpath -o "$RUNNER_TEMP/mm-history-dump" ./cmd/mm-history-dump
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Build and smoke-test the worker container
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 --load --build-arg VERSION="$GITHUB_SHA" \
+            --tag mm-sync-worker:ci .
+          test "$(docker image inspect --format '{{.Config.User}}' mm-sync-worker:ci)" = '65532:65532'
+          test "$(docker run --rm mm-sync-worker:ci --version)" = "$GITHUB_SHA"
+          trap 'docker rm -f mm-sync-worker-smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name mm-sync-worker-smoke --network none --read-only \
+            --cap-drop=ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,uid=65532,gid=65532,size=64m \
+            --tmpfs /data:rw,nosuid,nodev,uid=65532,gid=65532,size=64m \
+            -e MM_SYNC_SERVICE_TOKEN=synthetic-ci-only-not-a-secret \
+            -e CREDENTIAL_REDEEM_URL=http://core:8000/control-plane/internal/v1/credentials \
+            -e MATTERMOST_SYNC_HOST_ALLOWLIST=mattermost.example \
+            mm-sync-worker:ci
+          for n in {1..30}; do
+            if docker exec mm-sync-worker-smoke /mm-sync-worker --healthcheck; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs mm-sync-worker-smoke
+          exit 1
+
+  publish:
+    # The exact owning repo/branch can publish a candidate before review.
+    # Untrusted PRs only run verify, with no package write access.
+    if: github.event_name == 'push' && github.repository == 'h4r7w3l1/mm-history-dump'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Choose immutable revision tag and optional version tag
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="sha-$GITHUB_SHA"
+          case "$GITHUB_REF" in
+            refs/heads/feat/mm-sync-worker-ghcr) ;;
+            refs/tags/*)
+              version=${GITHUB_REF#refs/tags/}
+              [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]
+              git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+              ;;
+            *) exit 1 ;;
+          esac
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish amd64/arm64 OCI image and record exact digest
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tags=(--tag "$IMAGE:sha-$GITHUB_SHA")
+          if [[ "$VERSION" != "sha-$GITHUB_SHA" ]]; then tags+=(--tag "$IMAGE:$VERSION"); fi
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --provenance=mode=min --sbom=true \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --build-arg "VERSION=$GITHUB_SHA" "${tags[@]}" \
+            --metadata-file "$RUNNER_TEMP/mm-image.json" .
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/mm-image.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect --raw "$IMAGE@$digest" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]'
+          {
+            echo '### Published mm-sync-worker'
+            printf '\n`%s@%s`\n\n' "$IMAGE" "$digest"
+            printf 'For ctx-stack opt-in: `MM_SYNC_WORKER_SHA256=%s`\n' "${digest#sha256:}"
+          } >>"$GITHUB_STEP_SUMMARY"
